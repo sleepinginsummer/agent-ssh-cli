@@ -732,11 +732,13 @@ mod tests {
                     crate::exec::execute_remote_command_with_privilege_async(
                         &client, connection, command, false,
                         Some(crate::privilege::PrivilegeMode::Sudo),
+                        &crate::exec::ProbeCache::default(),
                     ),
                 ).await.unwrap().unwrap();
                 assert_eq!(output.exit_code, expected_code);
                 if expected_code == 0 {
-                    assert_eq!(output.stdout, "0");
+                    // 输出保留远端原始字节（含尾部换行），这里按行比较。
+                    assert_eq!(output.stdout.trim_end(), "0");
                 } else {
                     assert!(output.stderr.contains("a password is required"));
                 }

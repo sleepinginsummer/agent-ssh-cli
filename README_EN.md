@@ -102,7 +102,7 @@ The configuration file is an array, and each item represents one server:
 - `socksProxy`: SOCKS5 proxy address, for example `socks5://127.0.0.1:1080`; the scheme can also be omitted as `127.0.0.1:1080`
 - `jumpHost`: Jump host connection name, must reference another `name` in the config file
 - `pty`: Whether to allocate a pseudo-terminal, defaults to `false`; it can also be enabled per command with `exec --pty`
-- `allowedLocalPaths`: Legacy-compatible field; local paths are not restricted now
+- `maxOutputBytes`: Cap on output kept for a single `exec` (bytes), 64MB by default; excess is truncated and flagged as `"truncated": true` in `--json`
 - `commandWhitelist`: Command whitelist regular expression array
 - `commandBlacklist`: Command blacklist regular expression array
 
@@ -151,10 +151,7 @@ Reference configuration
     "privateKey": "/path/to/id_rsa",
     "passphrase": "******",
     "pty": false,
-    "allowedLocalPaths": [
-      "./tmp",
-      "./dist"
-    ],
+    "maxOutputBytes": 67108864,
     "commandWhitelist": [
       "^pwd$",
       "^ls(\\s|$)",

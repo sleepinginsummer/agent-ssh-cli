@@ -12,7 +12,7 @@
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D18-339933?logo=node.js&logoColor=white" alt="Node.js >=18"></a>
   <a href="https://www.npmjs.com/"><img src="https://img.shields.io/badge/npm-%3E%3D8-CB3837?logo=npm&logoColor=white" alt="npm >=8"></a>
   <a href="https://github.com/sleepinginsummer/agent-ssh-cli"><img src="https://img.shields.io/badge/sys-win%2Fmac%2Flinux-0078D6" alt="sys win/mac/linux"></a>
-  <a href="https://github.com/sleepinginsummer/agent-ssh-cli/releases"><img src="https://img.shields.io/badge/release-v0.8.3-blue" alt="release v0.8.3"></a>
+  <a href="https://github.com/sleepinginsummer/agent-ssh-cli/releases"><img src="https://img.shields.io/badge/release-v0.9.0-blue" alt="release v0.9.0"></a>
   <a href="https://github.com/sleepinginsummer/agent-ssh-cli/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome"></a>
 </p>
 
@@ -123,7 +123,7 @@ AGENT_SSH_CONFIG=/path/to/config.json
 - `privilegeEnabled`: 是否允许该连接使用 `exec --sudo/--su`，默认 `false`
 - `sudoUser`: sudo 目标用户，默认 `root`；`sudoPassword`/`sudoPasswordRef` 保存当前 SSH 用户的 sudo 密码，未配置时可复用 SSH 密码
 - `suUser`: su 目标用户，默认 `root`；`suPassword`/`suPasswordRef` 必须独立配置目标用户密码
-- `allowedLocalPaths`: 兼容旧配置字段，当前不限制本地路径
+- `maxOutputBytes`: 单次 `exec` 保留的输出上限（字节），默认 64MB；超限部分截断并在 `--json` 里标记 `"truncated": true`
 - `commandWhitelist`: 命令白名单正则数组
 - `commandBlacklist`: 命令黑名单正则数组
 
@@ -209,10 +209,7 @@ agentsshcli stop-editor --config /path/to/config.json
     "privateKey": "/path/to/id_rsa",
     "passphrase": "******",
     "pty": false,
-    "allowedLocalPaths": [
-      "./tmp",
-      "./dist"
-    ],
+    "maxOutputBytes": 67108864,
     "commandWhitelist": [
       "^pwd$",
       "^ls(\\s|$)",

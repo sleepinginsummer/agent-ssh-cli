@@ -5,15 +5,28 @@
 
 use crate::config::Connection;
 use crate::privilege::{
-    su_command, su_pty_command, sudo_command, sudo_passwordless_command, sudo_requires_tty,
-    PrivilegeMode, SUDO_PROMPT_MARKER, SUDO_REQUIRE_TTY_PROBE, SU_PTY_PROBE,
+    shell_single_quote, su_command, su_pty_command, sudo_command, sudo_passwordless_command,
+    sudo_requires_tty, PrivilegeMode, SUDO_PROMPT_MARKER, SUDO_REQUIRE_TTY_PROBE, SU_PTY_PROBE,
 };
 use crate::runtime::run_with_timeout;
 use crate::ssh::{connect_russh, RusshClient};
 use crate::{AppError, AppResult};
 
 use russh::{client, ChannelMsg, Disconnect};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+// 单次命令保留的输出上限默认值（连接配置 maxOutputBytes 可覆盖）。
+// daemon 是长命共享进程，一条大输出命令就能把它撑爆并连坐所有池化连接。
+pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
+
+// 提权探测结果缓存：探测结论只取决于远端主机，与命令无关。
+// daemon 把它挂在池化连接上，省掉每条提权命令一次探测往返。
+#[derive(Default)]
+pub(crate) struct ProbeCache {
+    sudo_requires_tty: OnceLock<bool>,
+    su_pty_supported: OnceLock<bool>,
+}
 
 // 远端命令执行结果：命令正常完成（无论退出码）时的结构化输出；
 // 会话异常/连接失败仍以 Err 返回。
@@ -21,6 +34,8 @@ pub(crate) struct ExecOutput {
     pub(crate) exit_code: u32,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
+    // 输出是否因超过 maxOutputBytes 被截断；调用方据此提示，JSON 模式如实返回。
+    pub(crate) truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -85,12 +100,27 @@ struct ChannelOutput {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     exit_status: Option<u32>,
+    truncated: bool,
+}
+
+// 追加输出并强制上限：超限部分直接丢弃（仍需继续读通道，否则远端会因窗口阻塞）。
+fn append_limited(target: &mut Vec<u8>, data: &[u8], limit: u64, truncated: &mut bool) {
+    let remaining = usize::try_from(limit)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(target.len());
+    if data.len() > remaining {
+        target.extend_from_slice(&data[..remaining]);
+        *truncated = true;
+        return;
+    }
+    target.extend_from_slice(data);
 }
 
 async fn collect_channel_output(
     mut channel: russh::Channel<client::Msg>,
     connection: &Connection,
     input: Option<CommandInput>,
+    max_output_bytes: u64,
 ) -> AppResult<ChannelOutput> {
     let mut input_sent = false;
     if let Some(command_input) = input.as_ref() {
@@ -102,6 +132,7 @@ async fn collect_channel_output(
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut exit_status = None;
+    let mut truncated = false;
     // 收到退出状态后只短暂等待 EOF，避免后台进程持有 stdout 导致通道永久不关闭。
     const EXIT_STATUS_EOF_TIMEOUT_MS: u64 = 2000;
     let mut after_exit_status = false;
@@ -116,8 +147,12 @@ async fn collect_channel_output(
             Ok(channel.wait().await)
         };
         match wait_result {
-            Ok(Some(ChannelMsg::Data { data })) => stdout.extend_from_slice(&data),
-            Ok(Some(ChannelMsg::ExtendedData { data, .. })) => stderr.extend_from_slice(&data),
+            Ok(Some(ChannelMsg::Data { data })) => {
+                append_limited(&mut stdout, &data, max_output_bytes, &mut truncated)
+            }
+            Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                append_limited(&mut stderr, &data, max_output_bytes, &mut truncated)
+            }
             Ok(Some(ChannelMsg::ExitStatus { exit_status: code })) => {
                 exit_status = Some(code);
                 after_exit_status = true;
@@ -137,8 +172,11 @@ async fn collect_channel_output(
                             connection.name, error
                         ))
                     })?;
-                    stderr.extend_from_slice(
+                    append_limited(
+                        &mut stderr,
                         "\n[remote] 提权认证失败：发送密码后再次收到密码提示".as_bytes(),
+                        max_output_bytes,
+                        &mut truncated,
                     );
                     exit_status = Some(1);
                     break;
@@ -158,6 +196,7 @@ async fn collect_channel_output(
         stdout,
         stderr,
         exit_status,
+        truncated,
     })
 }
 
@@ -167,41 +206,49 @@ async fn execute_remote_command_with_session_async(
     remote_command: &str,
     pty: bool,
     input: Option<CommandInput>,
+    max_output_bytes: u64,
 ) -> AppResult<ExecOutput> {
+    // 通道建立与 exec 请求失败时命令还没有下发到远端，标记 not_executed；
+    // 其余错误（会话中断、写入 stdin 失败）远端可能已经执行过，不能重试。
     let channel = session.channel_open_session().await.map_err(|error| {
-        AppError::new(format!("连接 {} 打开会话失败: {}", connection.name, error))
+        AppError::not_executed(format!("连接 {} 打开会话失败: {}", connection.name, error))
     })?;
     if pty {
         channel
             .request_pty(true, "xterm", 80, 24, 0, 0, &[])
             .await
             .map_err(|error| {
-                AppError::new(format!(
+                AppError::not_executed(format!(
                     "连接 {} 分配伪终端失败: {}",
                     connection.name, error
                 ))
             })?;
     }
     channel.exec(true, remote_command).await.map_err(|error| {
-        AppError::new(format!("连接 {} 执行命令失败: {}", connection.name, error))
+        AppError::not_executed(format!("连接 {} 执行命令失败: {}", connection.name, error))
     })?;
 
     let ChannelOutput {
         stdout,
         stderr,
         exit_status,
-    } = collect_channel_output(channel, connection, input).await?;
-    let stdout = String::from_utf8_lossy(&stdout).trim_end().to_string();
-    let stderr = String::from_utf8_lossy(&stderr).trim_end().to_string();
+        truncated,
+    } = collect_channel_output(channel, connection, input, max_output_bytes).await?;
+    // 保留远端原始字节（含尾部空白与换行）：--json 的消费方需要能还原精确输出，
+    // 展示层的 trim 交给 cli。
+    let stdout = String::from_utf8_lossy(&stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
     let code = match exit_status {
         Some(code) => code,
         None => {
             // 通道关闭但未收到退出状态：远端会话被异常终止
             // （例如 pkill -f 匹配到执行命令的 shell 自身），
             // 此时 stdout 不完整，不能静默当作成功返回。
-            let mut parts = Vec::new();
+            let stdout = stdout.trim_end();
+            let stderr = stderr.trim_end();
+            let mut parts: Vec<String> = Vec::new();
             if !stdout.is_empty() {
-                parts.push(stdout);
+                parts.push(stdout.to_string());
             }
             if !stderr.is_empty() {
                 parts.push(format!("[stderr]\n{}", stderr));
@@ -215,7 +262,53 @@ async fn execute_remote_command_with_session_async(
         exit_code: code,
         stdout,
         stderr,
+        truncated,
     })
+}
+
+// 提权探测结论只取决于远端主机，与具体命令无关，按会话缓存一次即可。
+async fn sudo_needs_tty(
+    session: &client::Handle<RusshClient>,
+    connection: &Connection,
+    probes: &ProbeCache,
+) -> AppResult<bool> {
+    if let Some(value) = probes.sudo_requires_tty.get() {
+        return Ok(*value);
+    }
+    let probe = execute_remote_command_with_session_async(
+        session,
+        connection,
+        SUDO_REQUIRE_TTY_PROBE,
+        false,
+        None,
+        DEFAULT_MAX_OUTPUT_BYTES,
+    )
+    .await?;
+    let value = sudo_requires_tty(&probe.stdout, &probe.stderr);
+    let _ = probes.sudo_requires_tty.set(value);
+    Ok(value)
+}
+
+async fn su_supports_pty(
+    session: &client::Handle<RusshClient>,
+    connection: &Connection,
+    probes: &ProbeCache,
+) -> AppResult<bool> {
+    if let Some(value) = probes.su_pty_supported.get() {
+        return Ok(*value);
+    }
+    let probe = execute_remote_command_with_session_async(
+        session,
+        connection,
+        SU_PTY_PROBE,
+        false,
+        None,
+        DEFAULT_MAX_OUTPUT_BYTES,
+    )
+    .await?;
+    let value = probe.exit_code == 0;
+    let _ = probes.su_pty_supported.set(value);
+    Ok(value)
 }
 
 async fn execute_sudo_command_async(
@@ -223,19 +316,10 @@ async fn execute_sudo_command_async(
     connection: &Connection,
     remote_command: &str,
     pty: bool,
+    probes: &ProbeCache,
 ) -> AppResult<ExecOutput> {
-    let mut use_pty = pty;
-    if !use_pty {
-        let probe = execute_remote_command_with_session_async(
-            session,
-            connection,
-            SUDO_REQUIRE_TTY_PROBE,
-            false,
-            None,
-        )
-        .await?;
-        use_pty = sudo_requires_tty(&probe.stdout, &probe.stderr);
-    }
+    let use_pty = pty || sudo_needs_tty(session, connection, probes).await?;
+    let max_output_bytes = connection.max_output_bytes();
     let (command, input) = match connection.sudo_password.as_deref() {
         Some(password) => (
             sudo_command(&connection.sudo_user, remote_command, use_pty),
@@ -250,7 +334,15 @@ async fn execute_sudo_command_async(
             None,
         ),
     };
-    execute_remote_command_with_session_async(session, connection, &command, use_pty, input).await
+    execute_remote_command_with_session_async(
+        session,
+        connection,
+        &command,
+        use_pty,
+        input,
+        max_output_bytes,
+    )
+    .await
 }
 // 仅对认证前的明确终端错误重试，普通命令失败与密码错误保持原样返回。
 fn su_requires_tty(output: &ExecOutput) -> bool {
@@ -266,15 +358,14 @@ async fn execute_su_command_async(
     session: &client::Handle<RusshClient>,
     connection: &Connection,
     remote_command: &str,
+    probes: &ProbeCache,
 ) -> AppResult<ExecOutput> {
     let password = connection
         .su_password
         .as_deref()
         .ok_or_else(|| AppError::new("su 凭据尚未解密"))?;
-    let su_pty_probe =
-        execute_remote_command_with_session_async(session, connection, SU_PTY_PROBE, false, None)
-            .await?;
-    if su_pty_probe.exit_code == 0 {
+    let max_output_bytes = connection.max_output_bytes();
+    if su_supports_pty(session, connection, probes).await? {
         let command = su_pty_command(&connection.su_user, remote_command);
         return execute_remote_command_with_session_async(
             session,
@@ -282,31 +373,38 @@ async fn execute_su_command_async(
             &command,
             false,
             Some(password_input(password, None)?),
+            max_output_bytes,
         )
         .await;
     }
     // 保留旧版 util-linux 可用的管道路径；coreutils su 明确要求 tty 时才重试。
-    // 此处尚未通过认证，目标命令未执行，因此重试不会重复执行用户命令。
-    let command = su_command(&connection.su_user, remote_command);
+    // 首次尝试就固定认证提示语言：否则非英文 locale 下 "must be a tty" 会被本地化，
+    // su_requires_tty 判定失效，用户只能拿到一条难懂的报错。
+    let command = format!(
+        "LC_ALL=C {}",
+        su_command(&connection.su_user, remote_command)
+    );
     let output = execute_remote_command_with_session_async(
         session,
         connection,
         &command,
         false,
         Some(password_input(password, None)?),
+        max_output_bytes,
     )
     .await?;
     if !su_requires_tty(&output) {
         return Ok(output);
     }
-    // 固定认证提示语言，等 su 关闭回显并输出提示后再送密码，避免终端回显或冲刷输入。
-    // /dev/null 重定向仍只在认证成功后的目标 shell 内生效。
+    // 此处尚未通过认证，目标命令未执行，因此重试不会重复执行用户命令。
+    // 等 su 关闭回显并输出提示后再送密码，避免终端回显或冲刷输入。
     execute_remote_command_with_session_async(
         session,
         connection,
-        &format!("LC_ALL=C {}", command),
+        &command,
         true,
         Some(password_input(password, Some("Password:"))?),
+        max_output_bytes,
     )
     .await
 }
@@ -317,6 +415,7 @@ pub(crate) async fn execute_remote_command_with_privilege_async(
     remote_command: &str,
     pty: bool,
     privilege: Option<PrivilegeMode>,
+    probes: &ProbeCache,
 ) -> AppResult<ExecOutput> {
     match privilege {
         None => {
@@ -326,14 +425,15 @@ pub(crate) async fn execute_remote_command_with_privilege_async(
                 remote_command,
                 pty,
                 None,
+                connection.max_output_bytes(),
             )
             .await
         }
         Some(PrivilegeMode::Sudo) => {
-            execute_sudo_command_async(session, connection, remote_command, pty).await
+            execute_sudo_command_async(session, connection, remote_command, pty, probes).await
         }
         Some(PrivilegeMode::Su) => {
-            execute_su_command_async(session, connection, remote_command).await
+            execute_su_command_async(session, connection, remote_command, probes).await
         }
     }
 }
@@ -346,12 +446,15 @@ async fn execute_remote_command_async(
     privilege: Option<PrivilegeMode>,
 ) -> AppResult<ExecOutput> {
     let session = connect_russh(configs, connection).await?;
+    // no-cache 路径每条命令都是新会话，探测缓存没有跨命令复用的意义。
+    let probes = ProbeCache::default();
     let result = execute_remote_command_with_privilege_async(
         &session,
         connection,
         remote_command,
         pty,
         privilege,
+        &probes,
     )
     .await;
     let _ = session
@@ -374,16 +477,13 @@ pub(crate) fn execute_remote_command(
     )
 }
 
-// 组合远端命令：可选的目录切换前缀 + 命令本体。目录名按 JSON 字符串转义，
-// 避免带空格/引号的路径破坏 `cd -- <dir> && <command>` 结构。
-pub(crate) fn command_with_directory(directory: Option<&str>, command: &str) -> AppResult<String> {
+// 组合远端命令：可选的目录切换前缀 + 命令本体。
+// 目录名必须按 shell 单引号转义：JSON 转义只处理引号/反斜杠，`$`、反引号落进
+// 双引号后仍会被 shell 展开，会静默 cd 到错误目录甚至在远端执行命令替换。
+pub(crate) fn command_with_directory(directory: Option<&str>, command: &str) -> String {
     match directory {
-        Some(directory) => Ok(format!(
-            "cd -- {} && {}",
-            serde_json::to_string(directory)?,
-            command
-        )),
-        None => Ok(command.to_string()),
+        Some(directory) => format!("cd -- {} && {}", shell_single_quote(directory), command),
+        None => command.to_string(),
     }
 }
 
@@ -399,6 +499,7 @@ mod tests {
             exit_code: 1,
             stdout: String::new(),
             stderr: "standard in must be a tty".into(),
+            truncated: false,
         };
         assert!(su_requires_tty(&output));
         output.stderr = "su: Authentication failure".into();
@@ -409,6 +510,34 @@ mod tests {
         output.exit_code = 1;
         output.stdout = "command already ran".into();
         assert!(!su_requires_tty(&output));
+    }
+
+    #[test]
+    fn directory_is_shell_quoted_not_json_quoted() {
+        // `$b` 在双引号里会被 shell 展开，必须单引号包裹。
+        assert_eq!(
+            command_with_directory(Some("/tmp/a$b"), "ls"),
+            "cd -- '/tmp/a$b' && ls"
+        );
+        // 反引号与内嵌单引号都不能逃出引用范围。
+        assert_eq!(
+            command_with_directory(Some("/tmp/it's`id -u`"), "ls"),
+            "cd -- '/tmp/it'\"'\"'s`id -u`' && ls"
+        );
+        assert_eq!(command_with_directory(None, "ls"), "ls");
+    }
+
+    #[test]
+    fn output_is_capped_and_flagged() {
+        let mut buffer = Vec::new();
+        let mut truncated = false;
+        append_limited(&mut buffer, b"0123456789", 4, &mut truncated);
+        assert_eq!(buffer, b"0123");
+        assert!(truncated);
+        // 截断后继续到达的数据一律丢弃，但仍要读完通道。
+        append_limited(&mut buffer, b"xyz", 4, &mut truncated);
+        assert_eq!(buffer, b"0123");
+        assert!(truncated);
     }
 
     #[test]
@@ -486,7 +615,7 @@ mod tests {
                 return finish(session, channel, 1);
             }
             if !self.terminals.contains(&channel) {
-                assert_eq!(command, su_command("root", "id -u"));
+                assert_eq!(command, format!("LC_ALL=C {}", su_command("root", "id -u")));
                 session.extended_data(channel, 1, "standard in must be a tty\n")?;
                 return finish(session, channel, 1);
             }
@@ -600,6 +729,7 @@ mod tests {
                         "id -u",
                         true,
                         Some(mode),
+                        &ProbeCache::default(),
                     ),
                 )
                 .await
@@ -609,7 +739,7 @@ mod tests {
                 if reject {
                     assert!(output.stderr.contains("再次收到密码提示"));
                 } else {
-                    assert_eq!(output.stdout, "0");
+                    assert_eq!(output.stdout, "0\n");
                     assert!(!output.stdout.contains("test-password"));
                 }
                 client

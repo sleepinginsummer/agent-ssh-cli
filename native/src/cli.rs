@@ -87,7 +87,7 @@ const HELP_EXEC: &str = r#"
 说明:
   在远端执行命令。默认不分配伪终端，可通过 --pty 临时开启。
   --sudo/--su: 使用配置中的 sudo 或 su 凭据提权执行，两者互斥且要求 privilegeEnabled=true。
-  --json: 输出结构化 JSON，字段为 exitCode/stdout/stderr。
+  --json: 输出结构化 JSON，字段为 exitCode/stdout/stderr/truncated。
 "#;
 
 const HELP_UPLOAD: &str = r#"
@@ -228,7 +228,7 @@ fn print_help(name: &str) -> AppResult<()> {
 
 fn parse_global_args(argv: Vec<String>) -> AppResult<GlobalArgs> {
     let mut args = argv.into_iter().peekable();
-    let mut config_path = default_config_path();
+    let mut config_path = default_config_path()?;
     let mut help = false;
     let mut version = false;
     let mut no_cache = false;
@@ -739,7 +739,7 @@ fn run_exec(argv: Vec<String>) -> AppResult<()> {
     let command = resolve_execute_command(&configs, &parsed)?;
     validate_command(connection, &command)?;
     let remote_command = match parsed.directory {
-        Some(ref directory) => command_with_directory(Some(directory), &command)?,
+        Some(ref directory) => command_with_directory(Some(directory), &command),
         None => command.clone(),
     };
     let output = if parsed.global.no_cache {
@@ -765,12 +765,14 @@ fn run_exec(argv: Vec<String>) -> AppResult<()> {
             exit_code: response.exit_code.unwrap_or(0),
             stdout: response.stdout.unwrap_or_default(),
             stderr: response.stderr.unwrap_or_default(),
+            truncated: response.truncated.unwrap_or(false),
         }
     };
     if parsed.json_output {
+        // stdout/stderr 原样返回（含尾部换行），truncated 标记输出是否被 maxOutputBytes 截断。
         println!(
             "{}",
-            serde_json::json!({"exitCode": output.exit_code, "stdout": output.stdout, "stderr": output.stderr})
+            serde_json::json!({"exitCode": output.exit_code, "stdout": output.stdout, "stderr": output.stderr, "truncated": output.truncated})
         );
         // JSON 模式下远端命令非零退出：进程退出码仍为 1（exitCode 字段已反映真实退出码），
         // 便于脚本按退出码判断成败；此处直接退出避免 main 重复输出错误 JSON。
@@ -779,17 +781,24 @@ fn run_exec(argv: Vec<String>) -> AppResult<()> {
         }
     } else if output.exit_code != 0 {
         // 文本模式保持原有行为：stdout/stderr 与退出码一起作为错误信息输出。
+        // 展示层做 trim，原始字节留给 --json。
         let mut parts = Vec::new();
-        if !output.stdout.is_empty() {
-            parts.push(output.stdout);
+        if !output.stdout.trim_end().is_empty() {
+            parts.push(output.stdout.trim_end().to_string());
         }
-        if !output.stderr.is_empty() {
-            parts.push(format!("[stderr]\n{}", output.stderr));
+        if !output.stderr.trim_end().is_empty() {
+            parts.push(format!("[stderr]\n{}", output.stderr.trim_end()));
         }
         parts.push(format!("[exit code] {}", output.exit_code));
         return Err(AppError::new(parts.join("\n")));
-    } else if !output.stdout.is_empty() {
-        println!("{}", output.stdout);
+    } else if !output.stdout.trim_end().is_empty() {
+        println!("{}", output.stdout.trim_end());
+    }
+    if output.truncated && !parsed.json_output {
+        eprintln!(
+            "[提示] 输出超过 maxOutputBytes 上限（{} 字节），已截断",
+            connection.max_output_bytes()
+        );
     }
     Ok(())
 }

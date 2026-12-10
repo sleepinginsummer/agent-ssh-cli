@@ -51,7 +51,7 @@ struct RawConnection {
     su_user: Option<String>,
     su_password: Option<String>,
     su_password_ref: Option<String>,
-    allowed_local_paths: Option<Vec<String>>,
+    max_output_bytes: Option<u64>,
     command_whitelist: Option<Vec<String>>,
     command_blacklist: Option<Vec<String>>,
 }
@@ -83,20 +83,34 @@ pub(crate) struct Connection {
     pub(crate) su_user: String,
     pub(crate) su_password: Option<String>,
     su_password_ref: Option<String>,
+    // 单次命令保留的输出上限；None 表示用 exec 模块的默认值。
+    max_output_bytes: Option<u64>,
     command_whitelist: Vec<PatternRule>,
     command_blacklist: Vec<PatternRule>,
 }
 
-pub(crate) fn default_config_path() -> PathBuf {
+impl Connection {
+    // 单次命令保留的输出上限：未配置时用默认值，避免一条大输出命令把 daemon 撑爆。
+    pub(crate) fn max_output_bytes(&self) -> u64 {
+        self.max_output_bytes
+            .unwrap_or(crate::exec::DEFAULT_MAX_OUTPUT_BYTES)
+    }
+}
+
+// 默认配置路径。HOME 与 USERPROFILE 都缺失时不回退到当前目录：
+// 那样会读到 ./ 下的另一份配置（或悄悄新建一份），用户完全无从察觉。
+pub(crate) fn default_config_path() -> AppResult<PathBuf> {
     if let Ok(value) = env::var("AGENT_SSH_CONFIG") {
         if !value.trim().is_empty() {
-            return PathBuf::from(value);
+            return Ok(PathBuf::from(value));
         }
     }
-    home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(DEFAULT_CONFIG_DIR)
-        .join(DEFAULT_CONFIG_FILE)
+    let home = home_dir().ok_or_else(|| {
+        AppError::new(
+            "无法确定用户主目录（HOME/USERPROFILE 均未设置）；请设置环境变量或用 AGENT_SSH_CONFIG 指定配置路径",
+        )
+    })?;
+    Ok(home.join(DEFAULT_CONFIG_DIR).join(DEFAULT_CONFIG_FILE))
 }
 
 // home_dir 仅由 windows 分支的 socket 目录逻辑跨模块使用。
@@ -119,7 +133,7 @@ pub(crate) fn project_root() -> AppResult<PathBuf> {
 }
 
 pub(crate) fn init_config() -> AppResult<()> {
-    let target = default_config_path();
+    let target = default_config_path()?;
     if target.exists() {
         return Err(AppError::new(format!(
             "{} 已存在，未覆盖",
@@ -146,27 +160,6 @@ pub(crate) fn init_config() -> AppResult<()> {
 
 fn is_non_empty(value: &Option<String>) -> bool {
     value.as_ref().is_some_and(|item| !item.trim().is_empty())
-}
-
-fn ensure_string_array(
-    values: Option<Vec<String>>,
-    field_name: &str,
-    index: usize,
-) -> AppResult<Vec<String>> {
-    values
-        .unwrap_or_default()
-        .into_iter()
-        .map(|value| {
-            if value.trim().is_empty() {
-                return Err(AppError::new(format!(
-                    "ssh-config.json 第 {} 项的 {} 必须只包含非空字符串",
-                    index + 1,
-                    field_name
-                )));
-            }
-            Ok(value)
-        })
-        .collect()
 }
 
 fn ensure_regex_array(
@@ -255,7 +248,7 @@ fn normalize_entry(entry: RawConnection, index: usize) -> AppResult<Connection> 
     let auth = normalize_auth(&entry, index)?;
     validate_optional_refs(&entry, index, &endpoint.name)?;
     let privilege = normalize_privilege(&entry, index)?;
-    let _ = ensure_string_array(entry.allowed_local_paths, "allowedLocalPaths", index)?;
+    let max_output_bytes = normalize_max_output_bytes(entry.max_output_bytes, index)?;
     Ok(Connection {
         name: endpoint.name,
         group: entry
@@ -280,9 +273,21 @@ fn normalize_entry(entry: RawConnection, index: usize) -> AppResult<Connection> 
         su_user: privilege.su_user,
         su_password: privilege.su_password,
         su_password_ref: privilege.su_password_ref,
+        max_output_bytes,
         command_whitelist: ensure_regex_array(entry.command_whitelist, "commandWhitelist", index)?,
         command_blacklist: ensure_regex_array(entry.command_blacklist, "commandBlacklist", index)?,
     })
+}
+
+// 输出上限留空表示用默认值；显式写 0 没有意义，按非法值拒绝。
+fn normalize_max_output_bytes(value: Option<u64>, index: usize) -> AppResult<Option<u64>> {
+    match value {
+        Some(0) => Err(AppError::new(format!(
+            "ssh-config.json 第 {} 项的 maxOutputBytes 必须大于 0",
+            index + 1
+        ))),
+        other => Ok(other),
+    }
 }
 
 fn normalize_endpoint(entry: &RawConnection, index: usize) -> AppResult<NormalizedEndpoint> {
@@ -1412,6 +1417,27 @@ mod tests {
     use super::*;
     use crate::test_support::write_config;
     use std::time::Duration;
+
+    // 输出上限默认走 64MB；显式配置生效；写 0 没有意义，必须报错而不是静默截断一切输出。
+    #[test]
+    fn max_output_bytes_defaults_and_rejects_zero() {
+        let (_dir, path) =
+            write_config(r#"[{"name":"a","host":"127.0.0.1","username":"u","password":"p"}]"#);
+        assert_eq!(
+            load_config(&path).unwrap()[0].max_output_bytes(),
+            crate::exec::DEFAULT_MAX_OUTPUT_BYTES
+        );
+
+        let (_dir2, path2) = write_config(
+            r#"[{"name":"a","host":"127.0.0.1","username":"u","password":"p","maxOutputBytes":1024}]"#,
+        );
+        assert_eq!(load_config(&path2).unwrap()[0].max_output_bytes(), 1024);
+
+        let (_dir3, path3) = write_config(
+            r#"[{"name":"a","host":"127.0.0.1","username":"u","password":"p","maxOutputBytes":0}]"#,
+        );
+        assert!(load_config(&path3).is_err());
+    }
 
     #[test]
     fn editor_roundtrip_preserves_classification_and_credentials() {

@@ -492,6 +492,6 @@ agentsshcli --version
 - `list` 不接受位置参数
 - `edit-config` / `stop-editor` 不接受 `--no-cache`、`--cache-ttl` 或位置参数；选择配置文件只使用 `--config <path>`
 - 编辑器 URL token 只用于当前本机页面，不得作为普通文本记录或发送到外部系统
-- `upload` / `download` 的本地路径按传入路径解析，不再限制在当前工作目录、项目目录或 `allowedLocalPaths` 内
+- `upload` / `download` 的本地路径按传入路径解析，不受工作目录或项目目录限制
 - 出现 `启动 SSH 缓存进程失败` 通常表示本地 Rust daemon 或其 socket 启动/握手失败；如需绕过缓存验证远端命令，应在子命令后添加 `--no-cache`
 - 所有失败统一在 stderr 输出错误信息，退出码为 `1`

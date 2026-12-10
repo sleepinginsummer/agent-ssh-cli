@@ -20,6 +20,9 @@ struct AppError {
     message: String,
     unknown_host_key: Option<host_key::UnknownHostKey>,
     timeout: bool,
+    // 失败时命令是否确定没有下发到远端（连接/通道建立阶段）。daemon 只有在这种情况下
+    // 才敢自动重连重发；其余错误远端可能已经执行过，重试会重复产生副作用。
+    not_executed: bool,
 }
 
 type AppResult<T> = Result<T, AppError>;
@@ -30,6 +33,15 @@ impl AppError {
             message: message.into(),
             unknown_host_key: None,
             timeout: false,
+            not_executed: false,
+        }
+    }
+
+    // 命令确定没有下发到远端时使用：调用方可以安全重试。
+    fn not_executed(message: impl Into<String>) -> Self {
+        Self {
+            not_executed: true,
+            ..Self::new(message)
         }
     }
 
@@ -38,12 +50,18 @@ impl AppError {
             message: message.into(),
             unknown_host_key: None,
             timeout: true,
+            not_executed: false,
         }
     }
 
     // 调用方用它区分“连接坏了，可以重试”和“超时了，远端可能已经执行过”。
     fn is_timeout(&self) -> bool {
         self.timeout
+    }
+
+    // 只有明确标记过的错误才代表“命令没下发”，其余一律按“可能已执行”处理。
+    fn is_not_executed(&self) -> bool {
+        self.not_executed
     }
 }
 

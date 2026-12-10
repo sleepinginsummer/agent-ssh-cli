@@ -2,7 +2,9 @@
 //
 // 依赖 `ssh`/`exec`/`transfer`/`runtime` 完成实际动作；CLI 侧只通过下方四个 pub(crate) 入口交互。
 
-use crate::exec::{command_with_directory, execute_remote_command_with_privilege_async};
+use crate::exec::{
+    command_with_directory, execute_remote_command_with_privilege_async, ProbeCache,
+};
 use crate::runtime::block_with_timeout;
 use crate::ssh::{connect_russh, RusshClient};
 use crate::transfer::{
@@ -66,6 +68,9 @@ pub(crate) struct DaemonResponse {
     pub(crate) exit_code: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) stderr: Option<String>,
+    // exec 专用：输出是否因超过 maxOutputBytes 被截断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) truncated: Option<bool>,
     // daemon 生命周期专用：请求它退出。不能用 stdout 当哨兵值——exec 的输出可以是任意
     // 内容（`echo stop` 就会命中），旧实现因此会把正常的命令结果当成退出信号。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -80,6 +85,8 @@ struct PoolEntry {
     session: client::Handle<RusshClient>,
     last_used_at: Instant,
     ttl_ms: u64,
+    // 提权探测结论：同一远端主机不变，随池化连接一起复用，省掉每条命令的探测往返。
+    probes: ProbeCache,
 }
 
 // 一次请求需要的连接信息：连接参数 + 建连时用到的完整配置 + 池键 + 可复用的会话。
@@ -218,7 +225,8 @@ impl DaemonState {
     }
 
     // 准备一次请求：校验配置归属、按需重载配置、解析凭据、取出可复用的会话。
-    // 建连放在锁外（见 connect_entry），持锁时间只有内存操作。
+    // 配置文件的 stat/读取/解析/解密都在锁外完成（见 prepare_config_reload），
+    // 持锁期间只做内存操作；凭据解密结果写回 inner.configs 后后续请求直接复用。
     fn prepare_request(
         &self,
         bound_config_path: &Path,
@@ -228,8 +236,16 @@ impl DaemonState {
         if request_config_path != bound_config_path {
             return Err(AppError::new("SSH 缓存进程拒绝访问非绑定配置文件"));
         }
+        let reload = prepare_config_reload(self, bound_config_path)?;
         let mut inner = self.lock_inner();
-        reload_daemon_config_if_changed(bound_config_path, &mut inner)?;
+        if let Some((snapshot, configs)) = reload {
+            inner.config_snapshot = snapshot;
+            if let Some(configs) = configs {
+                // 内容变了：旧池键可能对应已失效的连接，整池清空后按需重建。
+                inner.configs = configs;
+                inner.connections.clear();
+            }
+        }
         resolve_password_ref_for_connection(
             bound_config_path,
             &mut inner.configs,
@@ -282,6 +298,7 @@ impl DaemonState {
             session,
             last_used_at: Instant::now(),
             ttl_ms,
+            probes: ProbeCache::default(),
         })
     }
 
@@ -443,6 +460,16 @@ fn request_daemon(config_path: &Path, request: &serde_json::Value) -> AppResult<
     stream.flush()?;
     let response = read_daemon_response(&mut stream);
     if matches_empty_daemon_response(&response) {
+        let operation = request
+            .get("operation")
+            .and_then(|item| item.as_str())
+            .unwrap_or_default();
+        if !is_idempotent_operation(operation) {
+            return Err(AppError::new(format!(
+                "SSH 缓存进程在处理 {} 请求时退出，无法确认远端是否已执行；为避免重复执行不再自动重发，请先核对远端状态",
+                operation
+            )));
+        }
         ensure_daemon(&socket_path, config_path)?;
         let mut retry_stream = connect_socket(&socket_path, DAEMON_REQUEST_TIMEOUT_MS)?;
         retry_stream.write_all(line.as_bytes())?;
@@ -462,6 +489,12 @@ fn validate_daemon_response(response: DaemonResponse) -> AppResult<DaemonRespons
         ));
     }
     Ok(response)
+}
+
+// 只有幂等操作才能安全重发：daemon 若在“命令已执行、响应未回”时退出，
+// 重发 execute/upload/download 会把同一操作做两遍。
+fn is_idempotent_operation(operation: &str) -> bool {
+    matches!(operation, "ping" | "stop")
 }
 
 fn matches_empty_daemon_response(response: &AppResult<DaemonResponse>) -> bool {
@@ -718,18 +751,26 @@ fn windows_pipe_name_from_path(socket_path: &Path) -> String {
         .replace('/', "-")
 }
 
+// 请求行按块读取：逐字节 read 在频繁的 ping/健康检查下系统调用开销太高。
+// 每条连接只处理一个请求，读到 '\n' 之后不再复用这条流，因此不需要保留多余字节。
 fn read_line_from_socket<S: Read>(stream: &mut S) -> AppResult<String> {
+    // 请求行包含命令正文，正常远小于这个上限；超限说明对端异常，直接拒绝。
+    const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024 * 1024;
     let mut bytes = Vec::new();
-    let mut one = [0_u8; 1];
+    let mut chunk = [0_u8; 1024];
     loop {
-        let count = stream.read(&mut one)?;
+        let count = stream.read(&mut chunk)?;
         if count == 0 {
             break;
         }
-        if one[0] == b'\n' {
+        if let Some(index) = chunk[..count].iter().position(|byte| *byte == b'\n') {
+            bytes.extend_from_slice(&chunk[..index]);
             break;
         }
-        bytes.push(one[0]);
+        bytes.extend_from_slice(&chunk[..count]);
+        if bytes.len() > MAX_REQUEST_LINE_BYTES {
+            return Err(AppError::new("SSH 缓存进程请求过大"));
+        }
     }
     String::from_utf8(bytes)
         .map_err(|error| AppError::new(format!("SSH 缓存进程响应非法: {}", error)))
@@ -893,14 +934,25 @@ fn handle_daemon_execute(
             remote_command,
             options.pty,
             options.privilege,
+            &entry.probes,
         ),
     );
-    // 只有连接层面的失败才重连重试；远端非零退出码本来就不是 Err，不会重试。
-    // 客户端超时绝不能重试：那一刻远端命令可能已经执行并产生了副作用（写文件、改数据），
-    // 重连重跑会把非幂等命令执行两遍。
+    // 只有确定命令还没下发到远端时才重连重发。超时和会话中途断开都可能意味着
+    // 命令已经执行并产生了副作用（写文件、改数据），重跑会把非幂等命令执行两遍。
     let output = match execute_result {
         Ok(output) => output,
-        Err(error) if error.is_timeout() => return Err(error),
+        Err(error) if !error.is_not_executed() => {
+            // 超时说明命令大概率已经开始执行；其余断连同样无法确认远端状态。
+            let hint = if error.is_timeout() {
+                "命令可能已在远端开始执行"
+            } else {
+                "远端是否已执行无法确认"
+            };
+            return Err(AppError::new(format!(
+                "{}；{}，为避免重复执行不再自动重试，请先核对远端状态",
+                error, hint
+            )));
+        }
         Err(error) => {
             let _ = state.run_with_timeout(options.timeout_ms, async {
                 entry
@@ -920,6 +972,7 @@ fn handle_daemon_execute(
                         remote_command,
                         options.pty,
                         options.privilege,
+                        &entry.probes,
                     ),
                 )
                 .map_err(|retry_error| {
@@ -935,6 +988,7 @@ fn handle_daemon_execute(
         stdout: Some(output.stdout),
         exit_code: Some(output.exit_code),
         stderr: Some(output.stderr),
+        truncated: output.truncated.then_some(true),
         ..Default::default()
     })
 }
@@ -1061,7 +1115,7 @@ fn dispatch_daemon_operation(
                 .command
                 .as_deref()
                 .ok_or_else(|| AppError::new("daemon execute 缺少 command"))?;
-            let remote_command = command_with_directory(request.directory.as_deref(), command)?;
+            let remote_command = command_with_directory(request.directory.as_deref(), command);
             handle_daemon_execute(
                 state,
                 entry,
@@ -1155,20 +1209,28 @@ fn handle_daemon_download(
     })
 }
 
-fn reload_daemon_config_if_changed(config_path: &Path, inner: &mut DaemonInner) -> AppResult<()> {
-    if inner.config_snapshot.metadata_matches(config_path)? {
-        return Ok(());
+// 在锁外判断配置是否需要重载：先做一次廉价的 stat，只有元信息变了才读文件算哈希，
+// 哈希也变了才真正解析并解密凭据。返回值由调用方持锁安装，避免把文件 IO 放进临界区。
+fn prepare_config_reload(
+    state: &DaemonState,
+    config_path: &Path,
+) -> AppResult<Option<(ConfigSnapshot, Option<Vec<Connection>>)>> {
+    let stale = {
+        let inner = state.lock_inner();
+        !inner.config_snapshot.metadata_matches(config_path)?
+    };
+    if !stale {
+        return Ok(None);
     }
-    let current_snapshot = ConfigSnapshot::read(config_path)?;
-    if current_snapshot.hash == inner.config_snapshot.hash {
-        inner.config_snapshot = current_snapshot;
-        return Ok(());
-    }
-    let configs = load_config(config_path)?;
-    inner.config_snapshot = current_snapshot;
-    inner.configs = configs;
-    inner.connections.clear();
-    Ok(())
+    let snapshot = ConfigSnapshot::read(config_path)?;
+    // 元信息变了但内容没变（例如 touch）：只刷新快照，不动已建好的连接池。
+    let same_content = state.lock_inner().config_snapshot.hash == snapshot.hash;
+    let configs = if same_content {
+        None
+    } else {
+        Some(load_config(config_path)?)
+    };
+    Ok(Some((snapshot, configs)))
 }
 
 fn build_connection_key(
@@ -1249,6 +1311,15 @@ mod tests {
     use std::time::Duration;
     use tempfile::tempdir;
 
+    // 空响应重发的白名单：只有 ping/stop 可以重发，其余一律报错（避免重复执行命令或传输）。
+    #[test]
+    fn only_idempotent_operations_are_retried_after_empty_response() {
+        assert!(is_idempotent_operation("ping"));
+        assert!(is_idempotent_operation("stop"));
+        for operation in ["execute", "upload", "download", ""] {
+            assert!(!is_idempotent_operation(operation), "{operation}");
+        }
+    }
 
     #[test]
     fn stop_daemon_reports_not_running_without_socket() {

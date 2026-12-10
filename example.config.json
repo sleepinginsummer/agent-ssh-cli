@@ -9,9 +9,6 @@
     "password": "",
     "passwordRef": "agentsshcli:密码服务器",
     "jumpHost": "跳板机",
-    "allowedLocalPaths": [
-      "./tmp"
-    ],
     "commandBlacklist": [
       "(^|[;&|()\\s])rm(\\s|$)",
       "(^|[;&|()\\s])shutdown(\\s|$)",
@@ -37,10 +34,7 @@
     "privateKey": "/path/to/id_rsa",
     "passphrase": "******",
     "pty": false,
-    "allowedLocalPaths": [
-      "./tmp",
-      "./dist"
-    ],
+    "maxOutputBytes": 67108864,
     "commandWhitelist": [
       "^pwd$",
       "^ls(\\s|$)",

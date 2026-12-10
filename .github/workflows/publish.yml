@@ -16,9 +16,10 @@ on:
     tags:
       - 'v*'
 
+# 权限按 job 授予（最小权限）：构建与自检只需要读仓库，
+# 只有发布 job 需要 id-token（npm provenance），create-release 需要 contents: write。
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   build-platform:
@@ -90,6 +91,9 @@ jobs:
   publish-platform:
     # 需要全部平台构建成功；任一平台编译失败则一个包都不会发布。
     needs: build-platform
+    permissions:
+      contents: read
+      id-token: write
     # 仅 tag 触发时发布，workflow_dispatch 只做构建演练。
     if: startsWith(github.ref, 'refs/tags/v')
     strategy:
@@ -143,6 +147,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     environment: npm
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

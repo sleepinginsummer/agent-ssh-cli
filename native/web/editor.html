@@ -398,8 +398,10 @@
 
           <div class="tab-page" data-page="policy">
             <section class="form-section">
-              <div class="section-title"><h2>文件边界</h2></div>
-              <div class="fields"><div class="field full"><label for="f-allowedLocalPaths">允许的本地路径</label><textarea class="mono" id="f-allowedLocalPaths" data-array="allowedLocalPaths" placeholder="./tmp&#10;./dist"></textarea></div></div>
+              <div class="section-title"><h2>输出</h2></div>
+              <div class="fields">
+                <div class="field span-4"><label for="f-maxOutputBytes">输出上限（字节）</label><input class="mono" id="f-maxOutputBytes" data-field="maxOutputBytes" type="number" inputmode="numeric" min="1" placeholder="默认 67108864"><div class="error" data-error="maxOutputBytes" role="alert"></div></div>
+              </div>
             </section>
             <section class="form-section">
               <div class="section-title"><h2>命令规则</h2><button class="btn" id="add-default-blacklist" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>添加黑名单默认值</button></div>
@@ -453,7 +455,7 @@
 
   <script>
     const seed = [
-      { name: "生产应用", host: "10.20.8.14", port: 22, username: "deploy", passwordRef: "agentsshcli:生产应用", jumpHost: "公网跳板机", allowedLocalPaths: ["./dist", "./releases"] },
+      { name: "生产应用", host: "10.20.8.14", port: 22, username: "deploy", passwordRef: "agentsshcli:生产应用", jumpHost: "公网跳板机", maxOutputBytes: 67108864 },
       { name: "公网跳板机", host: "203.0.113.24", port: 2202, username: "ops", privateKey: "~/.ssh/ops_ed25519", socksProxy: "socks5://127.0.0.1:1080" },
       { name: "日志归档", host: "10.20.9.31", port: 22, username: "reader", privateKey: "~/.ssh/archive_rsa", privilegeEnabled: true, sudoUser: "root", sudoPasswordRef: "agentsshcli:日志归档:sudo", commandWhitelist: ["^ls(\\s|$)", "^cat\\s+/var/log/"] }
     ];
@@ -507,7 +509,7 @@
       { key: "sudoPasswordRef", type: "string" },
       { key: "suUser", type: "string" },
       { key: "suPasswordRef", type: "string" },
-      { key: "allowedLocalPaths", type: "array" },
+      { key: "maxOutputBytes", type: "number" },
       { key: "commandWhitelist", type: "array" },
       { key: "commandBlacklist", type: "array" }
     ];
@@ -516,6 +518,21 @@
     // 多行文本框只承载规则与路径；标签始终以数组保存，保留标签内部的换行。
     const arrayFields = FIELD_SCHEMA.filter(field => field.type === "array" && field.key !== "tags");
     const knownFields = new Set(FIELD_SCHEMA.map(field => field.key));
+
+    // EDITOR_RETIRED_FIELDS_START
+    // 已废弃字段不再生效：加载时剥离，否则旧配置会因“不支持字段”卡住编辑器，
+    // 连保存都不允许（allowedLocalPaths 是唯一一个）。
+    function stripRetiredFields(items) {
+      const retired = ["allowedLocalPaths"];
+      if (!Array.isArray(items)) return items;
+      for (const item of items) {
+        if (item && typeof item === "object") {
+          for (const key of retired) delete item[key];
+        }
+      }
+      return items;
+    }
+    // EDITOR_RETIRED_FIELDS_END
 
     function matchesFieldType(value, type) {
       if (type === "array") return Array.isArray(value) && value.every(item => typeof item === "string");
@@ -1013,7 +1030,9 @@
         if (!field) return;
         // 单行输入框会移除换行；未编辑分组时保留配置原值，避免其他字段更新造成数据损失。
         if (key === "group" && event?.target !== field) return;
-        const value = type === "number" ? Number(field.value) : field.value.trim();
+        // 数字输入留空表示“不设置”（例如 maxOutputBytes 用默认值），不能落成 0。
+        const raw = String(field.value).trim();
+        const value = type === "number" ? (raw === "" ? "" : Number(raw)) : raw.trim();
         if (value === "" || (type === "number" && !Number.isFinite(value))) delete item[key];
         else item[key] = value;
       });
@@ -1369,7 +1388,7 @@
       }
       try {
         const payload = await apiRequest("/api/config");
-        const nextConnections = payload.connections;
+        const nextConnections = stripRetiredFields(payload.connections);
         const connectionValidation = validateConnections(nextConnections);
         if (!connectionValidation.ok) throw new Error(`编辑器连接配置格式错误：${connectionValidation.message}`);
         const nextBlacklist = payload.defaults?.commandBlacklist;

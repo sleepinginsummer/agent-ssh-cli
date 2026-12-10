@@ -26,7 +26,9 @@ MAIN_PACKAGE="agent-ssh-cli"
 PLATFORM_PACKAGES=("darwin-arm64" "darwin-x64" "linux-x64" "linux-arm64")
 WINDOWS_PACKAGE="win32-x64"
 
-TARBALL_PATH="/tmp/verify-published-package.tgz"
+# 临时文件用 mktemp：固定 /tmp 路径在多用户机器上可被预置符号链接，并行运行也会互相覆盖。
+TARBALL_PATH=$(mktemp "${TMPDIR:-/tmp}/verify-published-package.XXXXXX.tgz")
+trap 'rm -f "$TARBALL_PATH"' EXIT
 failed=0
 
 check_package() {
@@ -57,5 +59,4 @@ for platform in "${PLATFORM_PACKAGES[@]}"; do
 done
 check_package "@agent-ssh-cli/${WINDOWS_PACKAGE}" "no" || failed=1
 
-rm -f "$TARBALL_PATH"
 exit "$failed"

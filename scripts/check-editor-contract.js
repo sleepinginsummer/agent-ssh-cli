@@ -53,6 +53,11 @@ const classificationSource = extractSection(
   "// EDITOR_CLASSIFICATION_END",
   "连接分类器"
 );
+const retiredFieldsSource = extractSection(
+  "// EDITOR_RETIRED_FIELDS_START",
+  "// EDITOR_RETIRED_FIELDS_END",
+  "废弃字段剥离"
+);
 const context = vm.createContext({});
 vm.runInContext(classificationSource, context);
 // 同时解析完整脚本，防止纯逻辑契约通过而页面存在语法错误。
@@ -313,4 +318,16 @@ assert.equal(targetDraftOnly.error, undefined);
 assert.deepEqual(targetDraftOnly.requests[1].body.passwordUpdates, []);
 assert.deepEqual(targetDraftOnly.requests[2].body.passwordUpdates, [jumpBefore.passwordUpdates[0]]);
 assert.deepEqual(targetDraftOnly.statuses.at(-1), ["连接成功", "success"]);
-console.log(`编辑器前端配置契约检查通过（${cases.length} 个样例，含主机信任流程）`);
+// 回归：已废弃的 allowedLocalPaths 必须在加载时剥离，否则旧配置会因“不支持字段”卡死编辑器。
+const retiredContext = vm.createContext({});
+vm.runInContext(retiredFieldsSource, retiredContext);
+retiredContext.items = [
+  { name: "a", host: "h", allowedLocalPaths: ["./x"] },
+  { name: "b" }
+];
+vm.runInContext("stripRetiredFields(items)", retiredContext);
+assert.equal(retiredContext.items[0].allowedLocalPaths, undefined);
+assert.equal(retiredContext.items[0].host, "h");
+assert.deepEqual(JSON.parse(JSON.stringify(retiredContext.items[1])), { name: "b" });
+assert.equal(vm.runInContext("stripRetiredFields(undefined)", retiredContext), undefined);
+console.log(`编辑器前端配置契约检查通过（${cases.length} 个样例，含主机信任流程与废弃字段剥离）`);

@@ -40,6 +40,51 @@ const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
 // 102400 字节并返回 SSH_FX_FAILURE（短写），所以按 64KB 切分，留出安全余量。
 const SFTP_WRITE_BYTES: usize = 64 * 1024;
 const TRANSFER_MAX_RETRIES: usize = 3;
+// 目录传输的并发文件数：SFTP 请求可多路复用，同一条 SSH 会话上并行 4 个文件即可
+// 掩盖往返延迟，又不会把服务端压垮。
+const TRANSFER_CONCURRENCY: usize = 4;
+
+// 同一任务内的并发 join。
+// SSH Handle 不是 Sync（内含 UnboundedReceiver），不能把 &Handle 交给 tokio::spawn；
+// 这里的所有并发 future 都在当前任务里轮询，因此手写一个最小的 join 即可。
+async fn join_all<T, F: std::future::Future<Output = T>>(futures: Vec<F>) -> Vec<T> {
+    let mut futures: Vec<std::pin::Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
+    let mut results: Vec<Option<T>> = (0..futures.len()).map(|_| None).collect();
+    let mut remaining = futures.len();
+    std::future::poll_fn(|context| {
+        for (index, future) in futures.iter_mut().enumerate() {
+            if results[index].is_some() {
+                continue;
+            }
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(context) {
+                results[index] = Some(value);
+                remaining -= 1;
+            }
+        }
+        if remaining == 0 {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    results
+        .into_iter()
+        .map(|value| value.expect("join_all 缺少结果"))
+        .collect()
+}
+
+// 目录上传任务：先收集清单，再统一并发上传。
+struct UploadTask {
+    local_path: PathBuf,
+    remote_path: String,
+}
+
+// 目录下载任务：同样先收集清单再并发下载。
+struct DownloadTask {
+    remote_path: String,
+    local_path: PathBuf,
+}
 // 续传进度写入服务端 meta 的最小间隔，崩溃后最多回退这么多字节重传。
 const UPLOAD_PROGRESS_PERSIST_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -273,16 +318,23 @@ async fn upload_file_once(
 
     remote_file.shutdown().await?;
     verify_remote_temp_size(sftp, temp_remote_path, file_size).await?;
-    // 尽量先删除目标文件，兼容不支持覆盖 rename 的 SFTP 服务端。
-    let _ = sftp.remove_file(remote_path.to_string()).await;
-    sftp.rename(temp_remote_path.to_string(), remote_path.to_string())
+    // 先直接 rename：多数 SFTP 服务端支持原子覆盖，目标文件不会有“先删后建”的缺失窗口。
+    // 只有覆盖被拒绝（不支持覆盖的服务端）时才回退到“删除目标再 rename”。
+    if sftp
+        .rename(temp_remote_path.to_string(), remote_path.to_string())
         .await
-        .map_err(|error| {
-            AppError::new(format!(
-                "连接 {} 替换远端文件失败: {}",
-                connection.name, error
-            ))
-        })?;
+        .is_err()
+    {
+        let _ = sftp.remove_file(remote_path.to_string()).await;
+        sftp.rename(temp_remote_path.to_string(), remote_path.to_string())
+            .await
+            .map_err(|error| {
+                AppError::new(format!(
+                    "连接 {} 替换远端文件失败: {}",
+                    connection.name, error
+                ))
+            })?;
+    }
     let _ = sftp.remove_file(temp_remote_meta_path.to_string()).await;
     eprintln!("上传完成: {} bytes", file_size);
     Ok(())
@@ -457,7 +509,41 @@ pub(crate) async fn download_file_with_session_async(
     remote_path: &str,
     local_path: &Path,
 ) -> AppResult<()> {
-    let sftp = open_sftp_session(session, connection).await?;
+    // 与上传对齐：瞬时失败按整次下载重试，失败重试会从本地 .part 的断点继续。
+    let mut last_error: Option<AppError> = None;
+    for attempt in 1..=TRANSFER_MAX_RETRIES {
+        let sftp = open_sftp_session(session, connection).await?;
+        let result = download_file_once(&sftp, connection, remote_path, local_path).await;
+        let _ = sftp.close().await;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < TRANSFER_MAX_RETRIES => {
+                eprintln!(
+                    "下载失败，准备重试 {}/{}: {}",
+                    attempt + 1,
+                    TRANSFER_MAX_RETRIES,
+                    error
+                );
+                last_error = Some(error);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(AppError::new(format!(
+        "下载失败，已重试 {} 次: {}",
+        TRANSFER_MAX_RETRIES,
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "未知错误".to_string())
+    )))
+}
+
+async fn download_file_once(
+    sftp: &SftpSession,
+    connection: &Connection,
+    remote_path: &str,
+    local_path: &Path,
+) -> AppResult<()> {
     let remote_metadata = sftp
         .metadata(remote_path.to_string())
         .await
@@ -531,7 +617,6 @@ pub(crate) async fn download_file_with_session_async(
         }
     }
     local_file.shutdown().await?;
-    let _ = sftp.close().await;
     if downloaded != remote_size {
         return Err(AppError::new(format!(
             "下载大小不一致: 期望 {} bytes，实际 {} bytes",
@@ -580,8 +665,7 @@ pub(crate) fn upload_file(
     remote_path: &str,
     timeout_ms: Option<u64>,
 ) -> AppResult<()> {
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|error| AppError::new(format!("创建 tokio runtime 失败: {}", error)))?;
+    let runtime = crate::runtime::shared_runtime()?;
     match timeout_ms {
         Some(timeout_ms) => block_with_timeout(
             &runtime,
@@ -610,8 +694,7 @@ pub(crate) fn download_file(
             download_file_async(configs, connection, remote_path, local_path),
         ),
         None => {
-            let runtime = tokio::runtime::Runtime::new()
-                .map_err(|error| AppError::new(format!("创建 tokio runtime 失败: {}", error)))?;
+            let runtime = crate::runtime::shared_runtime()?;
             runtime.block_on(download_file_async(
                 configs,
                 connection,
@@ -623,6 +706,8 @@ pub(crate) fn download_file(
 }
 
 // 远端目录逐级创建，已存在的层级忽略错误。
+// 远端目录逐级创建：已存在的层级视为成功，其余错误先确认目录确实可用再上报，
+// 避免把权限问题吞掉后在写文件阶段才以难懂的形式暴露。
 async fn ensure_remote_dir_all(sftp: &SftpSession, remote_dir: &str) -> AppResult<()> {
     let mut current = String::new();
     if remote_dir.starts_with('/') {
@@ -633,7 +718,22 @@ async fn ensure_remote_dir_all(sftp: &SftpSession, remote_dir: &str) -> AppResul
             current.push('/');
         }
         current.push_str(part);
-        let _ = sftp.create_dir(current.clone()).await;
+        if let Err(error) = sftp.create_dir(current.clone()).await {
+            // 多数服务端用 already-exists 表示“已存在”，也有服务端返回通用失败；
+            // 用 metadata 兜底确认，两种情况都能正确区分“已存在”与“真的失败”。
+            let already_dir = sftp
+                .metadata(current.clone())
+                .await
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false);
+            if already_dir {
+                continue;
+            }
+            return Err(AppError::new(format!(
+                "创建远端目录 {} 失败: {}",
+                current, error
+            )));
+        }
     }
     Ok(())
 }
@@ -651,11 +751,44 @@ pub(crate) async fn upload_dir_with_session_async(
             local_dir.display()
         )));
     }
+    // 一个 SFTP 会话完成“建齐目录 + 收集文件清单”：不再按目录层级和文件数反复握手。
     let sftp = open_sftp_session(session, connection).await?;
-    ensure_remote_dir_all(&sftp, remote_dir).await?;
+    let mut tasks = Vec::new();
+    if let Err(error) = collect_upload_tasks(&sftp, local_dir, remote_dir, &mut tasks).await {
+        let _ = sftp.close().await;
+        return Err(error);
+    }
+    let mut failed: Vec<&UploadTask> = Vec::new();
+    for chunk in tasks.chunks(TRANSFER_CONCURRENCY) {
+        let futures = chunk
+            .iter()
+            .map(|task| upload_file_shared(&sftp, connection, &task.local_path, &task.remote_path))
+            .collect();
+        for (task, result) in chunk.iter().zip(join_all(futures).await) {
+            if result.is_err() {
+                failed.push(task);
+            }
+        }
+    }
     let _ = sftp.close().await;
-    let entries = fs::read_dir(local_dir)?;
-    for entry in entries {
+    // 共享会话上失败的文件走慢路径：每次尝试重新开会话，保留原有的重试与续传语义。
+    // 共享会话整体损坏时，所有文件都会落到这里，逐个人工重建连接即可恢复。
+    for task in failed {
+        upload_file_with_session_async(session, connection, &task.local_path, &task.remote_path)
+            .await?;
+    }
+    Ok(())
+}
+
+// 本地目录遍历：逐层建远端目录并收集待上传文件，符号链接不跟随目录（防循环）。
+async fn collect_upload_tasks(
+    sftp: &SftpSession,
+    local_dir: &Path,
+    remote_dir: &str,
+    tasks: &mut Vec<UploadTask>,
+) -> AppResult<()> {
+    ensure_remote_dir_all(sftp, remote_dir).await?;
+    for entry in fs::read_dir(local_dir)? {
         let path = entry?.path();
         let name = path
             .file_name()
@@ -665,13 +798,7 @@ pub(crate) async fn upload_dir_with_session_async(
         let remote_child = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
         let file_type = fs::symlink_metadata(&path)?.file_type();
         if file_type.is_dir() {
-            Box::pin(upload_dir_with_session_async(
-                session,
-                connection,
-                &path,
-                &remote_child,
-            ))
-            .await?;
+            Box::pin(collect_upload_tasks(sftp, &path, &remote_child, tasks)).await?;
         } else if file_type.is_symlink() {
             // 符号链接不递归跟随（防目录循环）：指向目录的链接跳过，指向文件的链接上传其内容。
             let target_is_dir = fs::metadata(&path)
@@ -680,12 +807,42 @@ pub(crate) async fn upload_dir_with_session_async(
             if target_is_dir {
                 continue;
             }
-            upload_file_with_session_async(session, connection, &path, &remote_child).await?;
+            tasks.push(UploadTask {
+                local_path: path,
+                remote_path: remote_child,
+            });
         } else {
-            upload_file_with_session_async(session, connection, &path, &remote_child).await?;
+            tasks.push(UploadTask {
+                local_path: path,
+                remote_path: remote_child,
+            });
         }
     }
     Ok(())
+}
+
+// 共享会话上的单次上传：失败由调用方回退到带重试的独立会话路径。
+async fn upload_file_shared(
+    sftp: &SftpSession,
+    connection: &Connection,
+    local_path: &Path,
+    remote_path: &str,
+) -> AppResult<()> {
+    let local_metadata = fs::metadata(local_path)?;
+    let resume_meta = build_upload_resume_meta(&local_metadata);
+    let file_size = resume_meta.file_size;
+    upload_file_once(
+        sftp,
+        connection,
+        local_path,
+        remote_path,
+        &temporary_remote_path(remote_path),
+        &temporary_remote_meta_path(remote_path),
+        &resume_meta,
+        file_size,
+        1,
+    )
+    .await
 }
 
 pub(crate) async fn download_dir_with_session_async(
@@ -695,27 +852,69 @@ pub(crate) async fn download_dir_with_session_async(
     local_dir: &Path,
 ) -> AppResult<()> {
     fs::create_dir_all(local_dir)?;
+    // 一个 SFTP 会话遍历整棵目录树：不再为每个目录层级单独握手。
     let sftp = open_sftp_session(session, connection).await?;
-    let remote_meta = sftp.metadata(remote_dir.to_string()).await.map_err(|error| {
-        AppError::new(format!(
-            "连接 {} 读取远端目录信息失败: {}",
-            connection.name, error
-        ))
-    })?;
-    if !remote_meta.is_dir() {
+    let mut tasks = Vec::new();
+    if let Err(error) =
+        collect_download_tasks(&sftp, connection, remote_dir, local_dir, &mut tasks).await
+    {
         let _ = sftp.close().await;
+        return Err(error);
+    }
+    let mut failed: Vec<&DownloadTask> = Vec::new();
+    for chunk in tasks.chunks(TRANSFER_CONCURRENCY) {
+        let futures = chunk
+            .iter()
+            .map(|task| download_file_once(&sftp, connection, &task.remote_path, &task.local_path))
+            .collect();
+        for (task, result) in chunk.iter().zip(join_all(futures).await) {
+            if result.is_err() {
+                failed.push(task);
+            }
+        }
+    }
+    let _ = sftp.close().await;
+    // 共享会话上失败的先回退到带重试的独立会话路径（失败项很少，串行即可）。
+    for task in failed {
+        download_file_with_session_async(session, connection, &task.remote_path, &task.local_path)
+            .await?;
+    }
+    Ok(())
+}
+
+// 远端目录遍历：校验根路径是目录、按需创建本地目录并收集文件。
+async fn collect_download_tasks(
+    sftp: &SftpSession,
+    connection: &Connection,
+    remote_dir: &str,
+    local_dir: &Path,
+    tasks: &mut Vec<DownloadTask>,
+) -> AppResult<()> {
+    let remote_meta = sftp
+        .metadata(remote_dir.to_string())
+        .await
+        .map_err(|error| {
+            AppError::new(format!(
+                "连接 {} 读取远端目录信息失败: {}",
+                connection.name, error
+            ))
+        })?;
+    if !remote_meta.is_dir() {
         return Err(AppError::new(format!(
             "--recursive 下载需要远端目录路径: {}",
             remote_dir
         )));
     }
-    let entries = sftp.read_dir(remote_dir.to_string()).await.map_err(|error| {
-        AppError::new(format!(
-            "连接 {} 读取远端目录失败: {}",
-            connection.name, error
-        ))
-    })?;
-    let _ = sftp.close().await;
+    fs::create_dir_all(local_dir)?;
+    let entries = sftp
+        .read_dir(remote_dir.to_string())
+        .await
+        .map_err(|error| {
+            AppError::new(format!(
+                "连接 {} 读取远端目录失败: {}",
+                connection.name, error
+            ))
+        })?;
     for entry in entries {
         let name = entry.file_name();
         if name == "." || name == ".." {
@@ -724,15 +923,19 @@ pub(crate) async fn download_dir_with_session_async(
         let remote_child = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
         let local_child = local_dir.join(&name);
         if entry.file_type().is_dir() {
-            Box::pin(download_dir_with_session_async(
-                session,
+            Box::pin(collect_download_tasks(
+                sftp,
                 connection,
                 &remote_child,
                 &local_child,
+                tasks,
             ))
             .await?;
         } else if entry.file_type().is_file() {
-            download_file_with_session_async(session, connection, &remote_child, &local_child).await?;
+            tasks.push(DownloadTask {
+                remote_path: remote_child,
+                local_path: local_child,
+            });
         }
     }
     Ok(())
@@ -779,8 +982,7 @@ pub(crate) fn upload_dir(
             local_dir.display()
         )));
     }
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|error| AppError::new(format!("创建 tokio runtime 失败: {}", error)))?;
+    let runtime = crate::runtime::shared_runtime()?;
     match timeout_ms {
         Some(timeout_ms) => block_with_timeout(
             &runtime,
@@ -809,8 +1011,7 @@ pub(crate) fn download_dir(
             download_dir_async(configs, connection, remote_dir, local_dir),
         ),
         None => {
-            let runtime = tokio::runtime::Runtime::new()
-                .map_err(|error| AppError::new(format!("创建 tokio runtime 失败: {}", error)))?;
+            let runtime = crate::runtime::shared_runtime()?;
             runtime.block_on(download_dir_async(
                 configs,
                 connection,
@@ -824,6 +1025,28 @@ pub(crate) fn download_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration as StdDuration;
+
+    // 目录传输的并发依赖这个 join：顺序必须稳定，且慢任务完成后能唤醒整个 join。
+    #[test]
+    fn join_all_preserves_order_and_completes() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let futures: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = i32>>>> = vec![
+            Box::pin(async {
+                tokio::time::sleep(StdDuration::from_millis(20)).await;
+                1
+            }),
+            Box::pin(async { 2 }),
+            Box::pin(async {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+                3
+            }),
+        ];
+        let values = runtime.block_on(join_all(futures));
+        assert_eq!(values, vec![1, 2, 3]);
+        let empty: Vec<u8> = runtime.block_on(join_all(Vec::<std::future::Ready<u8>>::new()));
+        assert!(empty.is_empty());
+    }
 
     #[test]
     fn remote_parent_path_handles_absolute_relative_and_root() {
