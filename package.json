@@ -23,12 +23,13 @@
   "scripts": {
     "sync-version": "node scripts/sync-version.mjs",
     "version": "node scripts/sync-version.mjs",
-    "test": "node --check bin/agentsshcli.js && node scripts/check-cfg-ports.js && node scripts/check-editor-contract.js && cargo test --manifest-path native/Cargo.toml",
+    "test": "node --check bin/agentsshcli.js && node scripts/check-cfg-ports.js && node scripts/check-editor-contract.js && bash -n scripts/test-daemon-e2e.sh && cargo test --manifest-path native/Cargo.toml",
     "build:native": "cargo build --release --manifest-path native/Cargo.toml",
     "test:native": "cargo test --manifest-path native/Cargo.toml",
     "build:native-bin": "node scripts/build-native-bin.js",
     "build:native-package": "npm run build:native-bin && node scripts/build-native-package.js",
-    "verify:published": "bash scripts/verify-published-packages.sh"
+    "verify:published": "bash scripts/verify-published-packages.sh",
+    "test:e2e": "bash scripts/test-daemon-e2e.sh"
   },
   "optionalDependencies": {
     "@agent-ssh-cli/darwin-arm64": "0.8.3",
