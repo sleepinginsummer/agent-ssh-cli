@@ -148,10 +148,18 @@ fn cache_ttl(client: &DaemonClientConfig) -> u64 {
     client.cache_ttl_ms.unwrap_or(DEFAULT_CACHE_TTL_MS)
 }
 
-pub(crate) fn request_stop_daemon(config_path: &Path) -> AppResult<()> {
+/// 停止本机 daemon；返回是否真的有一个在跑的 daemon 被停掉。
+///
+/// stop 是幂等操作：daemon 没在跑时 connect 会直接失败（socket 或命名管道不存在），
+/// 这里返回 `Ok(false)` 而不是把底层 IO 错误抛给调用方——否则用户看到的是
+/// “No such file or directory (os error 2)”，既看不懂也不代表真的出错。
+/// 遗留的 socket 文件不需要在这里清理，下次启动时 `ensure_daemon` 会处理。
+pub(crate) fn request_stop_daemon(config_path: &Path) -> AppResult<bool> {
     let config_path = path_absolute(config_path)?;
     let socket_path = get_socket_path(&config_path)?;
-    let mut stream = connect_socket(&socket_path, DAEMON_REQUEST_TIMEOUT_MS)?;
+    let Ok(mut stream) = connect_socket(&socket_path, DAEMON_REQUEST_TIMEOUT_MS) else {
+        return Ok(false);
+    };
     let request = serde_json::json!({
         "operation": "stop",
         "configPath": config_path,
@@ -162,7 +170,7 @@ pub(crate) fn request_stop_daemon(config_path: &Path) -> AppResult<()> {
     stream.write_all(line.as_bytes())?;
     stream.flush()?;
     validate_daemon_response(read_daemon_response(&mut stream)?)?;
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn request_daemon_execute(request: &DaemonExecRequest) -> AppResult<DaemonResponse> {
@@ -1030,6 +1038,14 @@ mod tests {
     use std::time::Duration;
     use tempfile::tempdir;
 
+
+    #[test]
+    fn stop_daemon_reports_not_running_without_socket() {
+        // 没有 daemon 在跑时 connect 必然失败：stop 应返回“未运行”而不是抛底层 IO 错误。
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        assert!(!request_stop_daemon(&config_path).unwrap());
+    }
 
     #[test]
     fn daemon_response_round_trips_exec_fields() {

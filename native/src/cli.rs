@@ -706,8 +706,11 @@ fn run_stop_daemon(argv: Vec<String>) -> AppResult<()> {
             global.args.join(" ")
         )));
     }
-    request_stop_daemon(&global.config_path)?;
-    println!("SSH 缓存进程已停止");
+    if request_stop_daemon(&global.config_path)? {
+        println!("SSH 缓存进程已停止");
+    } else {
+        println!("SSH 缓存进程未运行");
+    }
     Ok(())
 }
 
