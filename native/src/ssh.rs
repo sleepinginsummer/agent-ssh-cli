@@ -352,7 +352,7 @@ async fn connect_russh_over_stream(
                     connection.host,
                     connection.port
                 ));
-                error.1 = key_receiver.try_recv().ok().map(|fingerprint| {
+                error.unknown_host_key = key_receiver.try_recv().ok().map(|fingerprint| {
                     crate::host_key::UnknownHostKey {
                         connection: connection.name.clone(),
                         host: connection.host.clone(),

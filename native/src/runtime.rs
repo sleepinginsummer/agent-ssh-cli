@@ -23,6 +23,24 @@ where
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_millis(timeout_ms), future)
             .await
-            .map_err(|_| AppError::new(format!("操作超时: {} ms", timeout_ms)))?
+            .map_err(|_| AppError::timeout(format!("操作超时: {} ms", timeout_ms)))?
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 超时必须带标记：daemon 的 exec 重试靠它区分“连接坏了”和“可能已经在远端跑过”。
+    #[test]
+    fn block_with_timeout_marks_timeout_errors() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = block_with_timeout(&runtime, 10, async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok::<(), AppError>(())
+        })
+        .unwrap_err();
+        assert!(error.is_timeout());
+        assert_eq!(error.to_string(), "操作超时: 10 ms");
+    }
 }

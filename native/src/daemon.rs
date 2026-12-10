@@ -16,6 +16,8 @@ use crate::config::{canonical_or_absolute, find_connection, load_config, lock_fi
 use russh::{client, Disconnect};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -64,6 +66,14 @@ pub(crate) struct DaemonResponse {
     pub(crate) exit_code: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) stderr: Option<String>,
+    // daemon 生命周期专用：请求它退出。不能用 stdout 当哨兵值——exec 的输出可以是任意
+    // 内容（`echo stop` 就会命中），旧实现因此会把正常的命令结果当成退出信号。
+    #[serde(default, skip_serializing_if = "is_false")]
+    stop: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 struct PoolEntry {
@@ -72,22 +82,234 @@ struct PoolEntry {
     ttl_ms: u64,
 }
 
-struct DaemonState {
-    runtime: tokio::runtime::Runtime,
+// 一次请求需要的连接信息：连接参数 + 建连时用到的完整配置 + 池键 + 可复用的会话。
+struct PreparedRequest {
+    connection: Connection,
+    configs: Vec<Connection>,
+    key: String,
+    entry: Option<PoolEntry>,
+}
+
+// 跨请求线程共享的可变状态。
+struct DaemonInner {
     config_snapshot: ConfigSnapshot,
     configs: Vec<Connection>,
     connections: HashMap<String, PoolEntry>,
 }
 
+struct DaemonState {
+    runtime: tokio::runtime::Runtime,
+    // 只有 Windows 的 wake_listener 会读它（Unix 主循环自带轮询，不需要主动唤醒）。
+    #[cfg_attr(unix, allow(dead_code))]
+    socket_path: PathBuf,
+    inner: Mutex<DaemonInner>,
+    // 在途请求数：大于 0 时不允许空闲退出，避免把请求连同进程一起结束。
+    active_requests: AtomicUsize,
+    stop_requested: AtomicBool,
+}
+
+// 在途请求计数守卫：Drop 时扣减，保证请求线程 panic 也不会让计数永久漏掉。
+struct ActiveRequest {
+    state: Arc<DaemonState>,
+}
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.state.active_requests.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl DaemonState {
-    fn new(config_path: &Path) -> AppResult<Self> {
+    fn new(config_path: &Path, socket_path: &Path) -> AppResult<Self> {
         Ok(Self {
             runtime: tokio::runtime::Runtime::new()
                 .map_err(|error| AppError::new(format!("创建 tokio runtime 失败: {}", error)))?,
-            config_snapshot: ConfigSnapshot::read(config_path)?,
-            configs: load_config(config_path)?,
-            connections: HashMap::new(),
+            socket_path: socket_path.to_path_buf(),
+            inner: Mutex::new(DaemonInner {
+                config_snapshot: ConfigSnapshot::read(config_path)?,
+                configs: load_config(config_path)?,
+                connections: HashMap::new(),
+            }),
+            active_requests: AtomicUsize::new(0),
+            stop_requested: AtomicBool::new(false),
         })
+    }
+
+    // 某个请求线程 panic 不该让 daemon 卡死：毒化的锁直接取回内部数据继续用。
+    fn lock_inner(&self) -> MutexGuard<'_, DaemonInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn begin_request(state: &Arc<DaemonState>) -> ActiveRequest {
+        state.active_requests.fetch_add(1, Ordering::SeqCst);
+        ActiveRequest {
+            state: Arc::clone(state),
+        }
+    }
+
+    // 收尾时等在途请求结束：进程直接退出会把正在上传/下载的连接掐断。
+    fn wait_for_requests(&self, timeout_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while self.active_requests() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(DAEMON_POLL_INTERVAL_MS));
+        }
+    }
+
+    fn active_requests(&self) -> usize {
+        self.active_requests.load(Ordering::SeqCst)
+    }
+
+    fn pool_is_empty(&self) -> bool {
+        self.lock_inner().connections.is_empty()
+    }
+
+    fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        self.wake_listener();
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop_requested.load(Ordering::SeqCst)
+    }
+
+    // 池里的会话不再使用时主动断开。russh 的 Handle::drop 只打日志、不关会话，
+    // 只从池里删掉会让本地和远端的连接一直挂到 inactivity_timeout 才回收。
+    fn disconnect_entry(&self, entry: PoolEntry) {
+        self.runtime.spawn(async move {
+            let _ = entry
+                .session
+                .disconnect(Disconnect::ByApplication, "", "English")
+                .await;
+        });
+    }
+
+    fn expire_connections(&self) {
+        let expired: Vec<PoolEntry> = {
+            let mut inner = self.lock_inner();
+            let keys: Vec<String> = inner
+                .connections
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.last_used_at.elapsed() >= Duration::from_millis(entry.ttl_ms)
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| inner.connections.remove(&key))
+                .collect()
+        };
+        for entry in expired {
+            self.disconnect_entry(entry);
+        }
+    }
+
+    fn close_all_connections(&self) {
+        let entries: Vec<PoolEntry> = self
+            .lock_inner()
+            .connections
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in entries {
+            self.disconnect_entry(entry);
+        }
+    }
+
+    // 准备一次请求：校验配置归属、按需重载配置、解析凭据、取出可复用的会话。
+    // 建连放在锁外（见 connect_entry），持锁时间只有内存操作。
+    fn prepare_request(
+        &self,
+        bound_config_path: &Path,
+        request: &DaemonRequest,
+    ) -> AppResult<PreparedRequest> {
+        let request_config_path = path_absolute(&request.config_path)?;
+        if request_config_path != bound_config_path {
+            return Err(AppError::new("SSH 缓存进程拒绝访问非绑定配置文件"));
+        }
+        let mut inner = self.lock_inner();
+        reload_daemon_config_if_changed(bound_config_path, &mut inner)?;
+        resolve_password_ref_for_connection(
+            bound_config_path,
+            &mut inner.configs,
+            &request.connection_name,
+        )?;
+        resolve_jump_password_refs(
+            bound_config_path,
+            &mut inner.configs,
+            &request.connection_name,
+        )?;
+        if let Some(mode) = request.privilege {
+            resolve_privilege_credentials(
+                bound_config_path,
+                &mut inner.configs,
+                &request.connection_name,
+                mode,
+            )?;
+        }
+        validate_jump_hosts(&inner.configs)?;
+        let connection = find_connection(&inner.configs, &request.connection_name)?.clone();
+        if request.operation == "execute" {
+            let command = request
+                .command
+                .as_deref()
+                .ok_or_else(|| AppError::new("daemon execute 缺少 command"))?;
+            validate_command(&connection, command)?;
+        }
+        let key = build_connection_key(bound_config_path, &inner.configs, &connection);
+        let entry = inner.connections.remove(&key);
+        let configs = inner.configs.clone();
+        Ok(PreparedRequest {
+            connection,
+            configs,
+            key,
+            entry,
+        })
+    }
+
+    fn connect_entry(
+        &self,
+        prepared: &PreparedRequest,
+        request: &DaemonRequest,
+        ttl_ms: u64,
+    ) -> AppResult<PoolEntry> {
+        let session = self.run_with_timeout(
+            request.timeout.unwrap_or(DAEMON_CONNECT_TIMEOUT_MS),
+            connect_russh(&prepared.configs, &prepared.connection),
+        )?;
+        Ok(PoolEntry {
+            session,
+            last_used_at: Instant::now(),
+            ttl_ms,
+        })
+    }
+
+    fn put_connection(&self, key: String, entry: PoolEntry) {
+        // 正在停止就不再回池，直接断开，避免退出前又留下一条连接。
+        if self.stop_requested() {
+            self.disconnect_entry(entry);
+            return;
+        }
+        let replaced = self.lock_inner().connections.insert(key, entry);
+        if let Some(replaced) = replaced {
+            // 同一条连接被并发请求各自建了一条：保留后回池的那条，多余的主动断开，
+            // 否则它会被静默丢弃，白占一条到 inactivity_timeout 才回收的连接。
+            self.disconnect_entry(replaced);
+        }
+    }
+
+    #[cfg(unix)]
+    fn wake_listener(&self) {
+        // Unix 主循环每 DAEMON_POLL_INTERVAL_MS 轮询一次，不需要额外唤醒。
+    }
+
+    #[cfg(windows)]
+    fn wake_listener(&self) {
+        // Windows 主线程阻塞在 accept 上：用一个自连接把它叫醒，让退出判定有机会执行。
+        if let Ok(stream) = connect_pipe(&self.socket_path) {
+            drop(stream);
+        }
     }
 
     fn run_with_timeout<T, F>(&self, timeout_ms: u64, future: F) -> AppResult<T>
@@ -102,6 +324,11 @@ const DEFAULT_CACHE_TTL_MS: u64 = 180_000;
 const DAEMON_START_TIMEOUT_MS: u64 = 3_000;
 const DAEMON_REQUEST_TIMEOUT_MS: u64 = 86_400_000;
 const DAEMON_RESPONSE_LENGTH_BYTES: usize = 8;
+const DAEMON_CONNECT_TIMEOUT_MS: u64 = 30_000;
+// 空闲退出判定与 accept 轮询的间隔：太小浪费 CPU，太大则空闲退出和 stop 的响应变慢。
+const DAEMON_POLL_INTERVAL_MS: u64 = 100;
+// stop 之后等在途请求收尾的最长时间，避免把正在进行的传输直接掐断。
+const DAEMON_STOP_DRAIN_MS: u64 = 5_000;
 
 // CLI 侧调用 daemon 的请求 DTO：daemon 不认识 CLI 解析层类型（Args），只接收这里的字段。
 pub(crate) struct DaemonClientConfig {
@@ -437,6 +664,27 @@ fn unlink_socket_path(socket_path: &Path) -> AppResult<()> {
     }
 }
 
+// socket 文件身份（设备号 + inode）：并发启动时路径可能已被另一个 daemon 重新绑定，
+// 退出前必须靠它判断“这个文件还是不是我绑定的那个”。
+#[cfg(unix)]
+fn socket_file_identity(socket_path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(socket_path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+// 只删自己绑定的 socket 文件：路径已被其他 daemon 接管时保持原样，
+// 否则后来的 daemon 会变成“进程还活着但没人连得上”。
+// Windows 的命名管道随进程消失，没有这个问题，也不需要这套判断。
+#[cfg(unix)]
+fn unlink_owned_socket(socket_path: &Path, bound: Option<(u64, u64)>) -> AppResult<()> {
+    if bound.is_some() && socket_file_identity(socket_path) == bound {
+        unlink_socket_path(socket_path)?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn connect_socket(socket_path: &Path, timeout_ms: u64) -> AppResult<UnixStream> {
     let stream = UnixStream::connect(socket_path)?;
@@ -447,13 +695,18 @@ fn connect_socket(socket_path: &Path, timeout_ms: u64) -> AppResult<UnixStream> 
 }
 
 #[cfg(windows)]
-fn connect_socket(socket_path: &Path, _timeout_ms: u64) -> AppResult<LocalSocketStream> {
+fn connect_pipe(socket_path: &Path) -> AppResult<LocalSocketStream> {
     let pipe_name = windows_pipe_name_from_path(socket_path);
     let name = pipe_name
         .as_str()
         .to_ns_name::<GenericNamespaced>()
         .map_err(|error| AppError::new(format!("Windows named pipe 名称非法: {}", error)))?;
     LocalSocketStream::connect(name).map_err(|error| AppError::new(error.to_string()))
+}
+
+#[cfg(windows)]
+fn connect_socket(socket_path: &Path, _timeout_ms: u64) -> AppResult<LocalSocketStream> {
+    connect_pipe(socket_path)
 }
 
 #[cfg(windows)]
@@ -521,38 +774,38 @@ pub(crate) fn run_daemon(argv: Vec<String>) -> AppResult<()> {
     let (socket_path, config_path) = parse_daemon_args(argv)?;
     let listener = UnixListener::bind(&socket_path)?;
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+    // 记住自己绑定的 socket 文件身份：并发启动时另一个 daemon 可能已占用同一路径，
+    // 退出时只能删自己那个，否则会把后来的 daemon 变成“活着但没人连得上”。
+    let bound_socket = socket_file_identity(&socket_path);
     let bound_config_path = path_absolute(&config_path)?;
-    let mut state = DaemonState::new(&bound_config_path)?;
+    let state = Arc::new(DaemonState::new(&bound_config_path, &socket_path)?);
+    listener.set_nonblocking(true)?;
     let mut last_activity_at = Instant::now();
     loop {
-        let wait_ms = next_daemon_wait_ms(&state.connections, last_activity_at);
-        listener.set_nonblocking(true)?;
         match listener.accept() {
             Ok((mut stream, _)) => {
-                stream.set_nonblocking(false)?;
-                last_activity_at = Instant::now();
-                let response =
-                    match handle_daemon_stream(&mut stream, &bound_config_path, &mut state) {
-                        Ok(response) => response,
-                        Err(error) => DaemonResponse {
-                            ok: false,
-                            message: Some(error.to_string()),
-                            stdout: None,
-                            ..Default::default()
-                        },
-                    };
-                let should_stop = response.stdout.as_deref() == Some("stop");
-                write_daemon_response(&mut stream, &response)?;
-                if should_stop {
-                    break;
+                if let Err(error) = stream.set_nonblocking(false) {
+                    eprintln!("SSH 缓存进程设置连接模式失败: {}", error);
+                    continue;
                 }
-                expire_connections(&mut state.connections);
+                last_activity_at = Instant::now();
+                // 每个连接一个线程：某个请求在跑时，探活和下一个请求照样能被处理。
+                let guard = DaemonState::begin_request(&state);
+                let state = Arc::clone(&state);
+                let bound_config_path = bound_config_path.clone();
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    serve_connection(&mut stream, &bound_config_path, &state);
+                });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(wait_ms.min(100)));
-                expire_connections(&mut state.connections);
-                if state.connections.is_empty()
-                    && last_activity_at.elapsed() >= Duration::from_millis(DEFAULT_CACHE_TTL_MS)
+                std::thread::sleep(Duration::from_millis(DAEMON_POLL_INTERVAL_MS));
+                state.expire_connections();
+                if state.stop_requested()
+                    || (state.active_requests() == 0
+                        && state.pool_is_empty()
+                        && last_activity_at.elapsed()
+                            >= Duration::from_millis(DEFAULT_CACHE_TTL_MS))
                 {
                     break;
                 }
@@ -560,7 +813,9 @@ pub(crate) fn run_daemon(argv: Vec<String>) -> AppResult<()> {
             Err(error) => return Err(error.into()),
         }
     }
-    unlink_socket_path(&socket_path)?;
+    state.wait_for_requests(DAEMON_STOP_DRAIN_MS);
+    state.close_all_connections();
+    unlink_owned_socket(&socket_path, bound_socket)?;
     Ok(())
 }
 
@@ -574,37 +829,29 @@ pub(crate) fn run_daemon(argv: Vec<String>) -> AppResult<()> {
         .map_err(|error| AppError::new(format!("Windows named pipe 名称非法: {}", error)))?;
     let listener = ListenerOptions::new().name(name).create_sync()?;
     let bound_config_path = path_absolute(&config_path)?;
-    let mut state = DaemonState::new(&bound_config_path)?;
-    let mut last_activity_at = Instant::now();
+    let state = Arc::new(DaemonState::new(&bound_config_path, &socket_path)?);
     loop {
         match listener.accept() {
             Ok(mut stream) => {
-                last_activity_at = Instant::now();
-                let response =
-                    match handle_daemon_stream(&mut stream, &bound_config_path, &mut state) {
-                        Ok(response) => response,
-                        Err(error) => DaemonResponse {
-                            ok: false,
-                            message: Some(error.to_string()),
-                            stdout: None,
-                            ..Default::default()
-                        },
-                    };
-                let should_stop = response.stdout.as_deref() == Some("stop");
-                write_daemon_response(&mut stream, &response)?;
-                if should_stop {
-                    break;
-                }
-                expire_connections(&mut state.connections);
+                let guard = DaemonState::begin_request(&state);
+                let state = Arc::clone(&state);
+                let bound_config_path = bound_config_path.clone();
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    serve_connection(&mut stream, &bound_config_path, &state);
+                });
             }
             Err(error) => return Err(AppError::new(error.to_string())),
         }
-        if state.connections.is_empty()
-            && last_activity_at.elapsed() >= Duration::from_millis(DEFAULT_CACHE_TTL_MS)
-        {
+        // 命名管道只能阻塞等待连接：过期连接在下一次连接时顺带清理，
+        // 空闲退出也只能在 accept 返回后判定（Windows 需要显式 stop 才会退出）。
+        state.expire_connections();
+        if state.stop_requested() {
             break;
         }
     }
+    state.wait_for_requests(DAEMON_STOP_DRAIN_MS);
+    state.close_all_connections();
     Ok(())
 }
 
@@ -624,37 +871,6 @@ fn parse_daemon_args(argv: Vec<String>) -> AppResult<(PathBuf, PathBuf)> {
     Ok((socket_path, config_path))
 }
 
-fn next_daemon_wait_ms(connections: &HashMap<String, PoolEntry>, last_activity_at: Instant) -> u64 {
-    if connections.is_empty() {
-        return DEFAULT_CACHE_TTL_MS
-            .saturating_sub(last_activity_at.elapsed().as_millis() as u64)
-            .max(100);
-    }
-    connections
-        .values()
-        .map(|entry| {
-            entry
-                .ttl_ms
-                .saturating_sub(entry.last_used_at.elapsed().as_millis() as u64)
-                .max(100)
-        })
-        .min()
-        .unwrap_or(DEFAULT_CACHE_TTL_MS)
-}
-
-fn expire_connections(connections: &mut HashMap<String, PoolEntry>) {
-    let expired: Vec<String> = connections
-        .iter()
-        .filter_map(|(key, entry)| {
-            (entry.last_used_at.elapsed() >= Duration::from_millis(entry.ttl_ms))
-                .then(|| key.clone())
-        })
-        .collect();
-    for key in expired {
-        connections.remove(&key);
-    }
-}
-
 #[derive(Clone, Copy)]
 struct DaemonExecuteOptions {
     pty: bool,
@@ -664,6 +880,7 @@ struct DaemonExecuteOptions {
 fn handle_daemon_execute(
     state: &DaemonState,
     entry: &mut PoolEntry,
+    configs: &[Connection],
     connection: &Connection,
     remote_command: &str,
     options: DaemonExecuteOptions,
@@ -678,9 +895,12 @@ fn handle_daemon_execute(
             options.privilege,
         ),
     );
-    // 仅当会话异常/连接失败（Err）时重连重试；远端非零退出码不会重试。
+    // 只有连接层面的失败才重连重试；远端非零退出码本来就不是 Err，不会重试。
+    // 客户端超时绝不能重试：那一刻远端命令可能已经执行并产生了副作用（写文件、改数据），
+    // 重连重跑会把非幂等命令执行两遍。
     let output = match execute_result {
         Ok(output) => output,
+        Err(error) if error.is_timeout() => return Err(error),
         Err(error) => {
             let _ = state.run_with_timeout(options.timeout_ms, async {
                 entry
@@ -689,10 +909,8 @@ fn handle_daemon_execute(
                     .await
                     .map_err(|error| AppError::new(format!("断开失效 SSH 缓存连接失败: {}", error)))
             });
-            let session = state.run_with_timeout(
-                options.timeout_ms,
-                connect_russh(&state.configs, connection),
-            )?;
+            let session =
+                state.run_with_timeout(options.timeout_ms, connect_russh(configs, connection))?;
             let output = state
                 .run_with_timeout(
                     options.timeout_ms,
@@ -717,46 +935,107 @@ fn handle_daemon_execute(
         stdout: Some(output.stdout),
         exit_code: Some(output.exit_code),
         stderr: Some(output.stderr),
+        ..Default::default()
     })
+}
+
+// 处理一次连接：读一个请求、执行、写回响应。任何失败都只影响这次连接——
+// 客户端提前断开（EPIPE）或请求非法都不允许把整个 daemon 带走。
+fn serve_connection<S: Read + Write>(
+    stream: &mut S,
+    bound_config_path: &Path,
+    state: &DaemonState,
+) {
+    match handle_daemon_stream(stream, bound_config_path, state) {
+        Ok(Some(response)) => {
+            let stop = response.stop;
+            if let Err(error) = write_daemon_response(stream, &response) {
+                eprintln!("SSH 缓存进程写回包失败（客户端可能已断开）: {}", error);
+            }
+            if stop {
+                state.request_stop();
+            }
+        }
+        // 客户端连上就断开（例如探活超时后放弃），没有请求需要处理，也不必回包。
+        Ok(None) => {}
+        Err(error) => {
+            let response = DaemonResponse {
+                ok: false,
+                message: Some(error.to_string()),
+                ..Default::default()
+            };
+            if let Err(write_error) = write_daemon_response(stream, &response) {
+                eprintln!(
+                    "SSH 缓存进程写回包失败（客户端可能已断开）: {}",
+                    write_error
+                );
+            }
+        }
+    }
 }
 
 fn handle_daemon_stream<S: Read + Write>(
     stream: &mut S,
     bound_config_path: &Path,
-    state: &mut DaemonState,
-) -> AppResult<DaemonResponse> {
-    let raw_value = read_request_value(stream)?;
+    state: &DaemonState,
+) -> AppResult<Option<DaemonResponse>> {
+    let line = read_line_from_socket(stream)?;
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let raw_value: serde_json::Value = serde_json::from_str(&line)?;
     match raw_value.get("operation").and_then(|item| item.as_str()) {
         Some("ping") => {
-            return Ok(DaemonResponse {
+            return Ok(Some(DaemonResponse {
                 ok: true,
                 ..Default::default()
-            })
+            }))
         }
         Some("stop") => {
-            return Ok(DaemonResponse {
+            return Ok(Some(DaemonResponse {
                 ok: true,
-                stdout: Some("stop".to_string()),
+                stop: true,
                 ..Default::default()
-            })
+            }))
         }
         _ => {}
     }
     let request: DaemonRequest = serde_json::from_value(raw_value)?;
-    let ttl_ms = request_ttl_ms(&request)?;
-    let connection = prepare_daemon_request(state, bound_config_path, &request)?;
-    let key = build_connection_key(bound_config_path, &state.configs, &connection);
-    let mut entry = acquire_pool_entry(state, &key, &connection, &request, ttl_ms)?;
-    let result = dispatch_daemon_operation(state, &mut entry, &connection, &request)?;
-    // 连接条目用完回存缓存池，刷新活跃时间后再执行 ttl 驱逐判定。
-    entry.last_used_at = Instant::now();
-    state.connections.insert(key, entry);
-    Ok(result)
+    handle_daemon_request(state, bound_config_path, &request).map(Some)
 }
 
-fn read_request_value<S: Read>(stream: &mut S) -> AppResult<serde_json::Value> {
-    let line = read_line_from_socket(stream)?;
-    Ok(serde_json::from_str(&line)?)
+fn handle_daemon_request(
+    state: &DaemonState,
+    bound_config_path: &Path,
+    request: &DaemonRequest,
+) -> AppResult<DaemonResponse> {
+    let ttl_ms = request_ttl_ms(request)?;
+    let mut prepared = state.prepare_request(bound_config_path, request)?;
+    // 池里没有可复用的会话时才建连；建连不持锁，不会挡住其他请求。
+    let mut entry = match prepared.entry.take() {
+        Some(entry) => entry,
+        None => state.connect_entry(&prepared, request, ttl_ms)?,
+    };
+    entry.ttl_ms = ttl_ms;
+    match dispatch_daemon_operation(
+        state,
+        &mut entry,
+        &prepared.configs,
+        &prepared.connection,
+        request,
+    ) {
+        Ok(response) => {
+            // 用完回存缓存池，刷新活跃时间后再执行 ttl 驱逐判定。
+            entry.last_used_at = Instant::now();
+            state.put_connection(prepared.key, entry);
+            Ok(response)
+        }
+        Err(error) => {
+            // 失败的会话不回池，并主动断开，避免本地和远端各留一条僵尸连接。
+            state.disconnect_entry(entry);
+            Err(error)
+        }
+    }
 }
 
 fn request_ttl_ms(request: &DaemonRequest) -> AppResult<u64> {
@@ -768,80 +1047,11 @@ fn request_ttl_ms(request: &DaemonRequest) -> AppResult<u64> {
 }
 
 // 校验请求作用域并刷新配置/凭据，返回本次操作使用的连接快照。
-fn prepare_daemon_request(
-    state: &mut DaemonState,
-    bound_config_path: &Path,
-    request: &DaemonRequest,
-) -> AppResult<Connection> {
-    let request_config_path = path_absolute(&request.config_path)?;
-    if request_config_path != bound_config_path {
-        return Err(AppError::new("SSH 缓存进程拒绝访问非绑定配置文件"));
-    }
-    reload_daemon_config_if_changed(bound_config_path, state)?;
-    resolve_password_ref_for_connection(
-        bound_config_path,
-        &mut state.configs,
-        &request.connection_name,
-    )?;
-    resolve_jump_password_refs(
-        bound_config_path,
-        &mut state.configs,
-        &request.connection_name,
-    )?;
-    if let Some(mode) = request.privilege {
-        resolve_privilege_credentials(
-            bound_config_path,
-            &mut state.configs,
-            &request.connection_name,
-            mode,
-        )?;
-    }
-    validate_jump_hosts(&state.configs)?;
-    let connection = find_connection(&state.configs, &request.connection_name)?.clone();
-    if request.operation == "execute" {
-        let command = request
-            .command
-            .as_deref()
-            .ok_or_else(|| AppError::new("daemon execute 缺少 command"))?;
-        validate_command(&connection, command)?;
-    }
-    Ok(connection)
-}
-
-// 从缓存池取连接；未命中时按请求超时新建并入库。
-fn acquire_pool_entry(
-    state: &mut DaemonState,
-    key: &str,
-    connection: &Connection,
-    request: &DaemonRequest,
-    ttl_ms: u64,
-) -> AppResult<PoolEntry> {
-    if !state.connections.contains_key(key) {
-        let session = state.run_with_timeout(
-            request.timeout.unwrap_or(30000),
-            connect_russh(&state.configs, connection),
-        )?;
-        state.connections.insert(
-            key.to_string(),
-            PoolEntry {
-                session,
-                last_used_at: Instant::now(),
-                ttl_ms,
-            },
-        );
-    }
-    let mut entry = state
-        .connections
-        .remove(key)
-        .ok_or_else(|| AppError::new("SSH 缓存连接状态异常"))?;
-    entry.ttl_ms = ttl_ms;
-    entry.last_used_at = Instant::now();
-    Ok(entry)
-}
 
 fn dispatch_daemon_operation(
-    state: &mut DaemonState,
+    state: &DaemonState,
     entry: &mut PoolEntry,
+    configs: &[Connection],
     connection: &Connection,
     request: &DaemonRequest,
 ) -> AppResult<DaemonResponse> {
@@ -855,6 +1065,7 @@ fn dispatch_daemon_operation(
             handle_daemon_execute(
                 state,
                 entry,
+                configs,
                 connection,
                 &remote_command,
                 DaemonExecuteOptions {
@@ -874,7 +1085,7 @@ fn dispatch_daemon_operation(
 }
 
 fn handle_daemon_upload(
-    state: &mut DaemonState,
+    state: &DaemonState,
     entry: &mut PoolEntry,
     connection: &Connection,
     request: &DaemonRequest,
@@ -908,7 +1119,7 @@ fn handle_daemon_upload(
 }
 
 fn handle_daemon_download(
-    state: &mut DaemonState,
+    state: &DaemonState,
     entry: &mut PoolEntry,
     connection: &Connection,
     request: &DaemonRequest,
@@ -944,19 +1155,19 @@ fn handle_daemon_download(
     })
 }
 
-fn reload_daemon_config_if_changed(config_path: &Path, state: &mut DaemonState) -> AppResult<()> {
-    if state.config_snapshot.metadata_matches(config_path)? {
+fn reload_daemon_config_if_changed(config_path: &Path, inner: &mut DaemonInner) -> AppResult<()> {
+    if inner.config_snapshot.metadata_matches(config_path)? {
         return Ok(());
     }
     let current_snapshot = ConfigSnapshot::read(config_path)?;
-    if current_snapshot.hash == state.config_snapshot.hash {
-        state.config_snapshot = current_snapshot;
+    if current_snapshot.hash == inner.config_snapshot.hash {
+        inner.config_snapshot = current_snapshot;
         return Ok(());
     }
     let configs = load_config(config_path)?;
-    state.config_snapshot = current_snapshot;
-    state.configs = configs;
-    state.connections.clear();
+    inner.config_snapshot = current_snapshot;
+    inner.configs = configs;
+    inner.connections.clear();
     Ok(())
 }
 
@@ -1081,6 +1292,53 @@ mod tests {
         assert_eq!(parsed.stdout.as_deref(), response.stdout.as_deref());
     }
 
+    #[test]
+    fn stop_flag_is_explicit_and_independent_of_stdout() {
+        // 回归：exec 的输出可以是任意内容（`echo stop` 就是一行 "stop"），
+        // 只有显式的 stop 字段才表示“请 daemon 退出”。
+        let exec = DaemonResponse {
+            ok: true,
+            stdout: Some("stop".to_string()),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        write_daemon_response(&mut bytes, &exec).unwrap();
+        assert!(!read_daemon_response(&mut bytes.as_slice()).unwrap().stop);
+
+        let stop = DaemonResponse {
+            ok: true,
+            stop: true,
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        write_daemon_response(&mut bytes, &stop).unwrap();
+        assert!(read_daemon_response(&mut bytes.as_slice()).unwrap().stop);
+    }
+
+    // 回归：并发启动时 socket 路径可能已被新 daemon 重新绑定，
+    // 旧 daemon 退出只允许删自己绑定的那个文件。
+    #[cfg(unix)]
+    #[test]
+    fn unlink_owned_socket_keeps_foreign_socket_file() {
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("daemon.sock");
+        fs::write(&socket_path, b"").unwrap();
+        let bound = socket_file_identity(&socket_path);
+        assert!(bound.is_some());
+
+        // 用另一个文件顶替路径，模拟“路径已被新 daemon 接管”。
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, b"").unwrap();
+        fs::remove_file(&socket_path).unwrap();
+        fs::rename(&replacement, &socket_path).unwrap();
+
+        unlink_owned_socket(&socket_path, bound).unwrap();
+        assert!(socket_path.exists());
+
+        // 身份一致时才真正删除。
+        unlink_owned_socket(&socket_path, socket_file_identity(&socket_path)).unwrap();
+        assert!(!socket_path.exists());
+    }
 
     #[cfg(unix)]
     #[test]

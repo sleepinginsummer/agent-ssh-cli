@@ -265,7 +265,7 @@ fn handle_connection_test(
         Ok(()) => serde_json::json!({"ok": true}),
         Err(error) => {
             eprintln!("配置编辑器 SSH 测试失败: {}", error);
-            serde_json::json!({"ok": false, "error": error.to_string(), "unknownHostKey": error.1})
+            serde_json::json!({"ok": false, "error": error.to_string(), "unknownHostKey": error.unknown_host_key})
         }
     })
 }

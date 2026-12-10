@@ -13,20 +13,43 @@ use std::env;
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// 命令/连接错误。unknown_host_key 供编辑器展示待确认的服务器指纹；
+// timeout 单独标记“操作超时”，daemon 据此避免重跑可能已经产生副作用的命令。
 #[derive(Debug, Clone)]
-struct AppError(String, Option<host_key::UnknownHostKey>);
+struct AppError {
+    message: String,
+    unknown_host_key: Option<host_key::UnknownHostKey>,
+    timeout: bool,
+}
 
 type AppResult<T> = Result<T, AppError>;
 
 impl AppError {
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into(), None)
+        Self {
+            message: message.into(),
+            unknown_host_key: None,
+            timeout: false,
+        }
+    }
+
+    fn timeout(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unknown_host_key: None,
+            timeout: true,
+        }
+    }
+
+    // 调用方用它区分“连接坏了，可以重试”和“超时了，远端可能已经执行过”。
+    fn is_timeout(&self) -> bool {
+        self.timeout
     }
 }
 
 impl std::fmt::Display for AppError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", self.message)
     }
 }
 
