@@ -17,16 +17,31 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UploadResumeMeta {
     file_size: u64,
     modified_ms: u64,
     chunk_bytes: usize,
+    // 已确认落盘的字节数：只有 flush 成功后才推进，续传必须从这里继续。
+    // 不能改用远端 .part 的大小——写请求失败时服务端可能已经落盘了一部分，
+    // 把这截尾巴当成已完成会让续传产出“大小对、内容坏”的文件。
+    // 下载侧复用该结构时不使用此字段（保持 0，序列化时省略，元数据比对不受影响）。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    confirmed_bytes: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
+// 单次 SFTP WRITE 的数据上限。Windows OpenSSH sftp-server 对超过 100KB 的写请求只落盘前
+// 102400 字节并返回 SSH_FX_FAILURE（短写），所以按 64KB 切分，留出安全余量。
+const SFTP_WRITE_BYTES: usize = 64 * 1024;
 const TRANSFER_MAX_RETRIES: usize = 3;
+// 续传进度写入服务端 meta 的最小间隔，崩溃后最多回退这么多字节重传。
+const UPLOAD_PROGRESS_PERSIST_BYTES: u64 = 8 * 1024 * 1024;
 
 async fn open_sftp_session(
     session: &client::Handle<RusshClient>,
@@ -107,6 +122,7 @@ fn build_upload_resume_meta(metadata: &std::fs::Metadata) -> UploadResumeMeta {
         file_size: metadata.len(),
         modified_ms,
         chunk_bytes: TRANSFER_CHUNK_BYTES,
+        confirmed_bytes: 0,
     }
 }
 
@@ -183,8 +199,8 @@ async fn upload_file_once(
     file_size: u64,
     attempt: usize,
 ) -> AppResult<()> {
-    ensure_upload_resume_meta(sftp, temp_remote_path, temp_remote_meta_path, resume_meta).await?;
-    let resume_offset = resolve_upload_resume_offset(sftp, temp_remote_path, file_size).await?;
+    let resume_offset =
+        prepare_upload_resume(sftp, temp_remote_path, temp_remote_meta_path, resume_meta).await?;
     let mut local_file = tokio::fs::File::open(local_path).await?;
     if resume_offset > 0 {
         local_file.seek(SeekFrom::Start(resume_offset)).await?;
@@ -194,8 +210,10 @@ async fn upload_file_once(
         );
     }
 
+    // 续传时不能用 APPEND：服务端会忽略偏移量，而 .part 尾部可能已经留有半截数据；
+    // 统一按偏移量写，确认进度之后的区域由本次上传重新覆盖。
     let open_flags = if resume_offset > 0 {
-        OpenFlags::CREATE | OpenFlags::APPEND | OpenFlags::WRITE
+        OpenFlags::CREATE | OpenFlags::WRITE
     } else {
         OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE
     };
@@ -208,9 +226,14 @@ async fn upload_file_once(
                 connection.name, error
             ))
         })?;
+    if resume_offset > 0 {
+        remote_file.seek(SeekFrom::Start(resume_offset)).await?;
+    }
 
     let mut buffer = vec![0_u8; TRANSFER_CHUNK_BYTES];
     let mut uploaded = resume_offset;
+    // 已写入 meta 的确认进度：续传只会从它之后继续。
+    let mut persisted = resume_offset;
     // 起点输出（0% 或续传点）；空文件场景也在这里显示 100%。
     print_upload_progress(uploaded, file_size, attempt)?;
     let mut last_percent = u64::MAX;
@@ -219,9 +242,18 @@ async fn upload_file_once(
         if read_bytes == 0 {
             break;
         }
-        remote_file.write_all(&buffer[..read_bytes]).await?;
+        // 单次请求过大会触发服务端短写（见 SFTP_WRITE_BYTES），按固定大小切片写入。
+        for piece in buffer[..read_bytes].chunks(SFTP_WRITE_BYTES) {
+            remote_file.write_all(piece).await?;
+        }
+        // 切片全部确认后才推进进度：中途失败时服务端可能已落盘一部分，
+        // 这段内容必须由下一次续传覆盖，不能算作已完成。
         remote_file.flush().await?;
         uploaded += read_bytes as u64;
+        if uploaded - persisted >= UPLOAD_PROGRESS_PERSIST_BYTES {
+            persist_upload_progress(sftp, temp_remote_meta_path, resume_meta, uploaded).await?;
+            persisted = uploaded;
+        }
         // 仅在百分比变化时输出，避免大文件逐 chunk 刷屏。
         let percent = if file_size == 0 {
             100
@@ -232,6 +264,11 @@ async fn upload_file_once(
             last_percent = percent;
             print_upload_progress(uploaded, file_size, attempt)?;
         }
+    }
+
+    // 写完后落一次确认进度：后续 shutdown/rename 失败时，下次可以直接复用已写完的数据。
+    if uploaded > persisted {
+        persist_upload_progress(sftp, temp_remote_meta_path, resume_meta, uploaded).await?;
     }
 
     remote_file.shutdown().await?;
@@ -251,24 +288,56 @@ async fn upload_file_once(
     Ok(())
 }
 
-async fn ensure_upload_resume_meta(
+// 续传起点的唯一可信来源是 meta 里记录的 confirmed_bytes：远端 .part 的实际大小可能包含
+// 一次失败写入留下的半截数据，直接拿来当起点就会得到大小正确、内容损坏的文件。
+async fn prepare_upload_resume(
     sftp: &SftpSession,
     temp_remote_path: &str,
     temp_remote_meta_path: &str,
     resume_meta: &UploadResumeMeta,
-) -> AppResult<()> {
-    let expected = serde_json::to_vec(resume_meta)?;
-    let current = match sftp.read(temp_remote_meta_path.to_string()).await {
-        Ok(bytes) => Some(bytes),
+) -> AppResult<u64> {
+    let previous = match sftp.read(temp_remote_meta_path.to_string()).await {
+        Ok(bytes) => serde_json::from_slice::<UploadResumeMeta>(&bytes).ok(),
         Err(_) => None,
     };
-    if current.as_deref() == Some(expected.as_slice()) {
-        return Ok(());
+    let part_size = sftp
+        .metadata(temp_remote_path.to_string())
+        .await
+        .ok()
+        .map(|metadata| metadata.size.unwrap_or(0));
+
+    if let (Some(previous), Some(part_size)) = (previous, part_size) {
+        // .part 比本地文件还长说明它不属于当前内容，同样不可续传。
+        if upload_resume_meta_matches(&previous, resume_meta) && part_size <= resume_meta.file_size
+        {
+            // 确认进度不可能超过实际文件长度，也不可能超过本地文件大小。
+            return Ok(previous
+                .confirmed_bytes
+                .min(part_size)
+                .min(resume_meta.file_size));
+        }
     }
 
-    // 本地文件特征变化时，旧 .part 不能安全续传，必须删除后重建元数据。
+    // 元数据缺失、损坏或本地文件特征变化：旧 .part 不可安全续传，删除后从头开始。
     let _ = sftp.remove_file(temp_remote_path.to_string()).await;
     let _ = sftp.remove_file(temp_remote_meta_path.to_string()).await;
+    write_upload_meta(sftp, temp_remote_meta_path, resume_meta).await?;
+    Ok(0)
+}
+
+// 只比对文件身份字段：confirmed_bytes 会随上传推进，不属于身份的一部分。
+fn upload_resume_meta_matches(current: &UploadResumeMeta, expected: &UploadResumeMeta) -> bool {
+    current.file_size == expected.file_size
+        && current.modified_ms == expected.modified_ms
+        && current.chunk_bytes == expected.chunk_bytes
+}
+
+async fn write_upload_meta(
+    sftp: &SftpSession,
+    temp_remote_meta_path: &str,
+    meta: &UploadResumeMeta,
+) -> AppResult<()> {
+    let expected = serde_json::to_vec(meta)?;
     let mut meta_file = sftp
         .open_with_flags(
             temp_remote_meta_path.to_string(),
@@ -287,25 +356,17 @@ async fn ensure_upload_resume_meta(
     Ok(())
 }
 
-async fn resolve_upload_resume_offset(
+// 把确认进度写回 meta。中途崩溃只会让进度落后（最多重传 UPLOAD_PROGRESS_PERSIST_BYTES），
+// 不会让进度超前于真正落盘的数据，因此续传始终从完整写入的位置继续。
+async fn persist_upload_progress(
     sftp: &SftpSession,
-    temp_remote_path: &str,
-    file_size: u64,
-) -> AppResult<u64> {
-    let metadata = match sftp.metadata(temp_remote_path.to_string()).await {
-        Ok(metadata) => metadata,
-        Err(_) => return Ok(0),
-    };
-    let remote_size = metadata.size.unwrap_or(0);
-    if remote_size == file_size {
-        return Ok(remote_size);
-    }
-    if remote_size < file_size {
-        return Ok(remote_size);
-    }
-    // 远端临时文件比本地还大，说明它不属于当前上传内容，删除后重传。
-    let _ = sftp.remove_file(temp_remote_path.to_string()).await;
-    Ok(0)
+    temp_remote_meta_path: &str,
+    resume_meta: &UploadResumeMeta,
+    confirmed_bytes: u64,
+) -> AppResult<()> {
+    let mut progress_meta = resume_meta.clone();
+    progress_meta.confirmed_bytes = confirmed_bytes;
+    write_upload_meta(sftp, temp_remote_meta_path, &progress_meta).await
 }
 
 async fn verify_remote_temp_size(
@@ -418,6 +479,8 @@ pub(crate) async fn download_file_with_session_async(
         file_size: remote_size,
         modified_ms,
         chunk_bytes: TRANSFER_CHUNK_BYTES,
+        // 下载侧不用确认进度：本地写失败会直接报错，不存在“半截数据被当成已下载”。
+        confirmed_bytes: 0,
     };
     let part_path = temporary_local_part_path(local_path);
     let meta_path = temporary_local_meta_path(local_path);
@@ -772,5 +835,54 @@ mod tests {
         assert_eq!(remote_parent_path("dir/"), None);
         // 尾部斜杠先被裁掉："/tmp/dir/" 视作目录 "/tmp/dir"，其父目录是 "/tmp"
         assert_eq!(remote_parent_path("/tmp/dir/").as_deref(), Some("/tmp"));
+    }
+
+    // 回归：旧版本写的 meta 没有 confirmedBytes，必须解析成“确认进度 0”，
+    // 绝不能退回用 .part 大小当起点——那正是静默损坏文件的成因。
+    #[test]
+    fn upload_resume_meta_parses_legacy_without_progress() {
+        let legacy: UploadResumeMeta =
+            serde_json::from_slice(br#"{"fileSize":10,"modifiedMs":20,"chunkBytes":1048576}"#)
+                .unwrap();
+        assert_eq!(legacy.file_size, 10);
+        assert_eq!(legacy.confirmed_bytes, 0);
+    }
+
+    // 下载侧复用同一个结构：确认进度为 0 时不参与序列化，元数据仍可与旧版本逐字节比对。
+    #[test]
+    fn upload_resume_meta_omits_zero_progress() {
+        let meta = UploadResumeMeta {
+            file_size: 10,
+            modified_ms: 20,
+            chunk_bytes: TRANSFER_CHUNK_BYTES,
+            confirmed_bytes: 0,
+        };
+        assert_eq!(
+            serde_json::to_string(&meta).unwrap(),
+            format!(
+                r#"{{"fileSize":10,"modifiedMs":20,"chunkBytes":{}}}"#,
+                TRANSFER_CHUNK_BYTES
+            )
+        );
+    }
+
+    #[test]
+    fn resume_identity_ignores_confirmed_progress() {
+        let base = UploadResumeMeta {
+            file_size: 10,
+            modified_ms: 20,
+            chunk_bytes: TRANSFER_CHUNK_BYTES,
+            confirmed_bytes: 0,
+        };
+        let progressed = UploadResumeMeta {
+            confirmed_bytes: 8,
+            ..base.clone()
+        };
+        assert!(upload_resume_meta_matches(&base, &progressed));
+        let changed = UploadResumeMeta {
+            file_size: 11,
+            ..base.clone()
+        };
+        assert!(!upload_resume_meta_matches(&base, &changed));
     }
 }
