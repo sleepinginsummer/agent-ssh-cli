@@ -4,7 +4,7 @@ use super::replace_file;
 use crate::{AppError, AppResult};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -76,10 +76,21 @@ fn write_synced(path: &Path, bytes: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
+fn sync_existing_file(path: &Path) -> AppResult<()> {
+    // Windows 的 FlushFileBuffers 要求句柄有写入权限；File::open 只读打开后 sync_all
+    // 会返回 os error 5（拒绝访问），这里用读写方式打开再刷盘。
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    Ok(())
+}
+
 fn copy_backup(source: &Path, backup: &Path) -> AppResult<()> {
     let _ = fs::remove_file(backup);
     fs::copy(source, backup)?;
-    File::open(backup)?.sync_all()?;
+    sync_existing_file(backup)?;
     Ok(())
 }
 
@@ -87,7 +98,7 @@ fn restore_backup(backup: &Path, destination: &Path, transaction_id: &str) -> Ap
     let recovery = destination.with_extension(format!("{}.recovery-tmp", transaction_id));
     let _ = fs::remove_file(&recovery);
     fs::copy(backup, &recovery)?;
-    File::open(&recovery)?.sync_all()?;
+    sync_existing_file(&recovery)?;
     replace_file(&recovery, destination)
 }
 
@@ -97,7 +108,7 @@ fn persist(transaction: &Transaction, paths: &Paths) -> AppResult<()> {
         .with_extension(format!("{}.manifest-tmp", transaction.id));
     write_synced(&manifest_tmp, &serde_json::to_vec(transaction)?)?;
     replace_file(&manifest_tmp, &paths.manifest)?;
-    File::open(&paths.manifest)?.sync_all()?;
+    sync_existing_file(&paths.manifest)?;
     Ok(())
 }
 

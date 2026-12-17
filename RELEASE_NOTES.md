@@ -1,5 +1,13 @@
 # Release Notes
 
+## v0.9.1
+
+修复 Windows 下配置编辑器保存密码引用时报 `拒绝访问。(os error 5)`：
+
+- 根因是编辑器双文件事务用只读句柄 `File::open(...).sync_all()` 刷盘，Windows `FlushFileBuffers` 要求句柄具备写权限，因此返回 os error 5；私钥方式不走该事务所以能保存。
+- 备份、恢复和事务清单三处刷盘改为读写方式打开后再同步；密码引用保存恢复正常。
+- 验证：`npm test` 102 项通过；在 Windows 10 主机上实测修复前 `File::open + sync_all` 稳定复现 os error 5，修复后的完整事务路径（manifest、备份、替换 secrets/config、回滚恢复、清理）通过；Windows 11 真机未跑完整 CLI，遵循同一系统 API 约束。
+
 ## v0.9.0
 
 按只读审计结论修复 10 处缺陷、7 处性能问题，并加固 CI 发布流程。
