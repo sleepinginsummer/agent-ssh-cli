@@ -25,6 +25,7 @@ if (!fs.existsSync(source)) {
   process.exit(1);
 }
 fs.mkdirSync(targetDir, { recursive: true });
+fs.copyFileSync(path.join(projectRoot, "LICENSE"), path.join(packageDir, "LICENSE"));
 fs.copyFileSync(source, target);
 if (platform !== "win32") {
   fs.chmodSync(target, 0o755);
@@ -33,14 +34,14 @@ const pkg = {
   name: packageName,
   version,
   description: `agent-ssh-cli native binary for ${platform}-${arch}`,
-  license: "MIT",
+  license: "SEE LICENSE IN LICENSE",
   repository: {
     type: "git",
     url: "https://github.com/sleepinginsummer/agent-ssh-cli"
   },
   os: [osMap[platform]],
   cpu: [cpuMap[arch]],
-  files: ["bin/"],
+  files: ["bin/", "LICENSE"],
   publishConfig: {
     access: "public"
   }
