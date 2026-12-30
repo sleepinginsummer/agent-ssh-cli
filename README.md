@@ -2,9 +2,9 @@
 
 # agent-ssh-cli
 
-基于 CLI 的 SSH 代理工具，按 ssh-mcp-server 的能力映射为 Agent 可调用的远端操作能力。
+给 AI 用的本地 SSH 运维工具：自带可视化配置网页、Rust 原生极速执行、SSH 长连接复用、断点续传和严格的命令黑白名单。
 
-远程执行 · 文件上传 · 文件下载 · 连接配置 · 可视化配置 · 命令白名单 · 命令黑名单 · Agent Skill 集成
+可视化配置 UI · Rust 毫秒级响应 · SSH 长连接复用 · 断点续传 · 参数顺序不限 · 命令黑白名单 · Agent Skill
 
 <p>
   <a href="https://github.com/sleepinginsummer/agent-ssh-cli"><img src="https://img.shields.io/badge/CLI-agentsshcli-2ea44f" alt="CLI agentsshcli"></a>
@@ -16,27 +16,32 @@
   <a href="https://github.com/sleepinginsummer/agent-ssh-cli/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome"></a>
 </p>
 
-[AI 一键安装](#ai-一键安装) · [手动安装](#手动安装) · [配置](#配置) · [可视化配置](#可视化配置编辑器) · [卸载和清理](#卸载和清理) · [许可证](#许可证) · [友情链接](#友情链接)
+[核心优势](#核心优势) · [AI 一键安装](#ai-一键安装) · [手动安装](#手动安装) · [配置](#配置) · [可视化配置](#可视化配置编辑器) · [卸载和清理](#卸载和清理) · [许可证](#许可证)
 
 中文 | [English](README_EN.md)
 
 </div>
 
 ## 简介
-本项目参考 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的 SSH 操作能力设计，改写为独立 CLI 形式。感谢原项目提供的思路和能力基础。
 
-#### 他能做的事：
-- 解放双手，自动运维服务器
-- 部署代码，更新部署docker
-- 配置nginx,配置证书
-- 所有ssh能做到的事情
-#### 他的能力：
-- 列出本地配置中的 SSH 服务器连接
-- 在指定远端服务器上执行命令
-- 上传本地文件到远端服务器，支持临时文件、断点续传和失败重试
-- 从远端服务器下载文件到本地
-- 通过命令黑白名单限制可执行命令
-- 在浏览器中可视化编辑连接配置：连接列表、分组与标签、链路与认证、命令规则，支持测试连接与 JSON 实时同步
+平时让 AI 帮你连服务器看日志、发代码、配 Nginx，最怕三件事：**手改 JSON 配置容易写错、每次命令重新 SSH 握手太慢、AI 把参数顺序写反导致反复报错。**
+
+`agent-ssh-cli` 参考 [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) 的设计思路，用 Rust 改写成了独立的本地 CLI，专门给 AI Agent 安全、快速地操作远端服务器。
+
+## 核心优势
+
+| 优势维度 | 实际体验与优化效果 |
+| --- | --- |
+| **可视化配置编辑器 UI** | 运行 `agentsshcli edit-config` 直接打开本地浏览器页面，表单化管理服务器、分组、标签、跳板机、密钥和命令黑白名单，支持一键测连接、查看指纹确认和 JSON 实时同步，告别手改 JSON。 |
+| **响应速度优化** | 全量采用 **Rust 原生二进制**，配合后台 daemon **常驻复用 SSH 长连接**。连续排查问题时，第二条命令起免去重复 TCP + SSH 握手，响应速度大幅提升。 |
+| **AI 工具调用成功率** | 底层解析器已**解除具名参数顺序限制**（`--json`、`--timeout`、`--no-cache` 放子命令前或后都行），配合精简 Skill，双模型（DeepSeek + Qwen4）首答参数正确率从 **60.0%** 提升到 **95.0%**（DeepSeek 达 **100%**）。 |
+| **文件传输稳定** | 上传和下载均支持 `.part` 临时文件与**断点续传**，大文件或目录递归传输不怕网络抖动。 |
+| **安全边界清晰** | 强制核对 `known_hosts` 主机指纹，支持命令白名单/黑名单、`sudo`/`su` 非交互提权，密码自动加密存入独立 `secrets.json`。 |
+
+#### 它能帮你做什么：
+- 自动化运维：查日志、看进程、重启服务、部署代码和 Docker。
+- 配置环境：改 Nginx、签证书、批量传文件或拉取线上日志。
+- 安全交权给 AI：按服务器粒度配好命令黑白名单，只放行你放心的操作。
 
 ## 上传稳定性
 

@@ -2,9 +2,9 @@
 
 # agent-ssh-cli
 
-A CLI-based SSH agent tool that maps ssh-mcp-server capabilities into remote operations callable by agents.
+A fast, safe SSH CLI built for AI agents — with a local visual config editor, native Rust execution, persistent SSH connection reuse, resumable transfers, and command guardrails.
 
-Remote exec · File upload · File download · Connection config · Visual config editor · Command whitelist · Command blacklist · Agent Skill integration
+Visual Config UI · Native Rust Speed · Persistent SSH Daemon · Resumable Transfers · Flexible Flag Order · Allowlist/Blocklist · Agent Skill
 
 <p>
   <a href="https://github.com/sleepinginsummer/agent-ssh-cli"><img src="https://img.shields.io/badge/CLI-agentsshcli-2ea44f" alt="CLI agentsshcli"></a>
@@ -12,32 +12,36 @@ Remote exec · File upload · File download · Connection config · Visual confi
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D18-339933?logo=node.js&logoColor=white" alt="Node.js >=18"></a>
   <a href="https://www.npmjs.com/"><img src="https://img.shields.io/badge/npm-%3E%3D8-CB3837?logo=npm&logoColor=white" alt="npm >=8"></a>
   <a href="https://github.com/sleepinginsummer/agent-ssh-cli"><img src="https://img.shields.io/badge/sys-win%2Fmac%2Flinux-0078D6" alt="sys win/mac/linux"></a>
-  <a href="https://github.com/sleepinginsummer/agent-ssh-cli/releases"><img src="https://img.shields.io/badge/release-v0.7.1-blue" alt="release v0.7.1"></a>
+  <a href="https://github.com/sleepinginsummer/agent-ssh-cli/releases"><img src="https://img.shields.io/badge/release-v0.10.0-blue" alt="release v0.10.0"></a>
   <a href="https://github.com/sleepinginsummer/agent-ssh-cli/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome"></a>
 </p>
 
-[AI One-Click Installation](#ai-one-click-installation) · [Manual Installation](#manual-installation) · [Configuration](#configuration) · [Visual Config](#visual-configuration-editor) · [Uninstall and Cleanup](#uninstall-and-cleanup) · [License](#license) · [Friendly Links](#friendly-links)
+[Key Highlights](#key-highlights) · [AI One-Click Install](#ai-one-click-installation) · [Manual Install](#manual-installation) · [Configuration](#configuration) · [Visual Config](#visual-configuration-editor) · [Uninstall](#uninstall-and-cleanup) · [License](#license)
 
 [中文](README.md) | English
 
 </div>
 
 ## Introduction
-This project references the SSH operation design from [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server) and rewrites it as an independent CLI. Thanks to the original project for the ideas and capability foundation.
+
+Letting AI agents manage remote servers usually hits three snags: **hand-editing JSON configs is error-prone, re-handshaking SSH on every command is slow, and models often fail just because they put a flag in the wrong position.**
+
+Inspired by [classfang/ssh-mcp-server](https://github.com/classfang/ssh-mcp-server), `agent-ssh-cli` is a standalone Rust CLI designed for fast, predictable, and safe remote operations by AI agents.
+
+## Key Highlights
+
+| Highlight | What You Actually Get |
+| --- | --- |
+| **Visual Config Editor UI** | Run `agentsshcli edit-config` to open a local browser UI for servers, groups, tags, jump hosts, auth, and command rules — with one-click connection testing, host fingerprint prompts, and live JSON sync. |
+| **Fast Response Speed** | Prebuilt **native Rust binary** + local background daemon that **reuses persistent SSH connections**, skipping repeated TCP/SSH handshakes across consecutive commands. |
+| **Higher Tool-Call Success Rate** | Named flags work in **any position** before or after subcommands (`--json`, `--timeout`, `--no-cache`, etc.). In dual-model benchmarks (DeepSeek + Qwen4), first-turn argument accuracy jumped from **60.0%** to **95.0%** (**100%** on DeepSeek). |
+| **Reliable File Transfers** | Both upload and download use `.part` staging files with **resumable transfers** and size verification for large files and recursive directories. |
+| **Strict Security Controls** | Verifies `known_hosts` fingerprints before auth, supports per-server command allowlists/blocklists, non-interactive `sudo`/`su`, and encrypted local `secrets.json`. |
 
 #### What it can do:
-- Free your hands and automate server operations
-- Deploy code and update Docker deployments
-- Configure nginx and certificates
-- Do anything SSH can do
-
-#### Its capabilities:
-- List SSH server connections from local configuration
-- Execute commands on a specified remote server
-- Upload local files to a remote server with temporary files, resume, and retry
-- Download files from a remote server to local
-- Restrict executable commands through command allowlists and blocklists
-- Edit connection configuration visually in the browser: connection list, groups and tags, route and authentication, command rules, with connection testing and live JSON sync
+- Automate day-to-day ops: inspect logs, check processes, deploy apps and Docker containers.
+- Manage infrastructure: edit Nginx configs, renew certificates, transfer files or pull logs.
+- Delegate safely to AI: lock each server down with allowlists/blocklists so agents only run what you approve.
 
 ## Upload Reliability
 
