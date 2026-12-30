@@ -65,22 +65,6 @@
 - 如使用私钥认证，私钥文件需对当前用户可读
 - 预编译平台包支持 macOS arm64/x64、Linux x64/arm64、Windows x64
 
-### 常用参数
-
-选项可放在子命令和位置参数前后，如 `--json exec server "echo --no-cache" --timeout 5000`。值紧跟选项，位置参数保持原顺序。整条命令和含空格的路径各用引号包裹，`--` 后只读位置参数。
-
-- `exec --timeout <ms>`: 单次命令超时，默认 `30000`
-- `upload` / `download --timeout <ms>`: 传输总超时，默认不限制（大文件允许长时间运行）
-- `upload` / `download --recursive`: 递归传输目录，保持相对路径；符号链接不跟随，指向目录的链接跳过、指向文件的链接上传其内容
-- `upload` 单文件上传不创建远端目录：目标目录不存在（或同名路径是文件）时报「远端目录不存在或不可访问」，请先创建目录，或改用 `--recursive` 上传整个目录
-- 下载支持断点续传：中断后本地保留 `.part` 文件，下次自动从断点继续
-- `exec` / `upload` / `download --json`: 输出结构化 JSON（`exitCode`/`stdout`/`stderr`），`exitCode` 为远端命令真实退出码，便于脚本和 AI 解析
-- `agentsshcli init-config`: 生成默认配置文件到 `~/.agent-ssh-cli/config.json`
-- `agentsshcli edit-config [--config <path>]`: 启动仅监听 `127.0.0.1` 的可视化配置编辑器并打开浏览器
-- `agentsshcli stop-editor [--config <path>]`: 停止当前配置对应的编辑器服务
-- `agentsshcli stop-daemon`: 停止当前配置对应的 SSH 缓存进程
-- 远端会话异常终止时提示 `[remote] 会话异常终止（无退出状态）`，不会静默返回成功
-
 ### 安装步骤
 
 1. 全局安装：
