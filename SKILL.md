@@ -104,7 +104,7 @@ agentsshcli trust-host --fingerprint 'SHA256:<用户确认的指纹>' '<connecti
 agentsshcli trust-host --config /path/to/config.json --fingerprint 'SHA256:<用户确认的指纹>' '<connectionName>'
 ```
 
-- `--fingerprint` 必填，仅接受完整的 SHA256 指纹，必须放在连接名前；`--config` 放在其前面。
+- `--fingerprint` 必填，仅接受完整的 SHA256 指纹。
 - 命令通过该连接原有的直连、SOCKS5 或跳板机路径完成握手，不认证目标机、不执行命令。跳板机若未登记，先取得用户确认并登记跳板机。
 - 指纹不匹配或已有不同公钥时拒绝写入，不覆盖旧记录；同一公钥已登记时不重复追加。只有传入指纹与握手公钥一致且没有该主机记录时才写入 `~/.ssh/known_hosts`。
 - `ssh-keyscan` 或首次连接返回的指纹可以作为用户确认的对象，但不能声称它们已经独立核实服务器身份。用户确认后可以登记，不得因缺少独立核实而拒绝；登记失败时检查具体错误，不改用跳过校验的参数。
@@ -214,13 +214,13 @@ npm test
 - `--help`, `-h`: 输出帮助
 - `--version`, `-v`: 输出版本
 
-`exec`、`upload`、`download` 默认使用 Rust daemon 连接缓存，用于减少连续操作时重复 SSH 握手和认证的开销；只有传入 `--no-cache` 时才会跳过缓存并直连。缓存相关参数如下：
+`exec`、`upload`、`download` 默认复用 daemon 的 SSH 连接。
 
 - `--no-cache`: 跳过 Rust daemon 连接缓存，本次命令独立建立并关闭连接，即直连模式
 - `--cache-ttl <ms>`: 设置 Rust daemon 连接缓存空闲毫秒数，默认 `180000`
 - `--json`: `exec`、`upload`、`download` 输出结构化 JSON（字段 `exitCode`/`stdout`/`stderr`），便于脚本和 AI 解析
 
-所有参数（`--no-cache`、`--cache-ttl`、`--json`、`--timeout`、`--pty` 等）必须放在连接名（第一个位置参数）之前，相互之间可任意顺序混排；放在连接名之后会被当作命令内容的一部分而报「不支持的参数」，命令请用引号包裹。
+选项可放在子命令、具名参数和位置参数前后，值紧跟选项。位置参数按原顺序补齐未指定的字段。整条命令、含空格的路径各用引号包裹。`--` 后只读位置参数，如 `upload server -- --json /tmp/data` 中的 `--json` 是本地文件名。
 
 ## init-config
 
@@ -287,7 +287,6 @@ agentsshcli exec --su "<connectionName>" "id && pwd"
 
 当用户要求通过现有非 root 连接使用 sudo、su、root 身份或切换目标用户执行命令时，必须使用 CLI 顶层参数 `--sudo` 或 `--su`，不得自行改用远端交互命令。
 
-- `--sudo`/`--su` 必须放在连接名或 `--connection` 之前。
 - 禁止把 `sudo`、`sudo -S`、`sudo -n`、`su` 或 `su -c` 拼入 `<command>`；这种写法绕过 CLI 的提权密码通道，可能等待交互输入或错误判断为工具不支持密码。
 - 不得因为普通 `su -c` 超时就判断 `agentsshcli` 无法响应密码提示；`agentsshcli 0.5.0+` 会通过 SSH channel stdin 自动发送配置中的加密凭据。
 - `--su --json` 成功时，`stderr` 可能仍包含远端 `Password:` 提示文字；该提示不包含真实密码，也不代表认证失败。必须结合 JSON `exitCode` 和 `stdout` 中的 `whoami`/`id -u` 判断结果。
@@ -314,7 +313,7 @@ agentsshcli exec "<connectionName>" "sudo -n id"
 ```bash
 agentsshcli exec --connection "<connectionName>" --command "<command>" --directory "/root" --timeout 5000
 agentsshcli exec --connection "<connectionName>" --command-file "./script.sh" --timeout 5000
-agentsshcli exec --no-cache --connection "<connectionName>" --command "<command>"
+agentsshcli exec --config ./hosts.json --no-cache --json --timeout 5000 --connection "<connectionName>" --command "<command>"
 ```
 
 参数：
@@ -331,8 +330,6 @@ agentsshcli exec --no-cache --connection "<connectionName>" --command "<command>
 - `--sudo`: 使用 sudo 提权执行，要求连接配置 `privilegeEnabled: true`
 - `--su`: 使用 su 切换用户执行，要求连接配置 `privilegeEnabled: true`；与 `--sudo` 互斥
 - `--json`: 输出结构化 JSON（`exitCode`/`stdout`/`stderr`）
-- `--no-cache`: 不复用连接，必须放在连接名或 `--connection` 前
-- `--cache-ttl <ms>`: 连接缓存空闲毫秒数，必须放在连接名或 `--connection` 前
 
 提权模式只支持非交互命令：CLI 通过 SSH channel stdin 发送密码后关闭 stdin，目标命令不能继续读取输入。sudo 独立凭据缺失时可复用 SSH 密码；无可用密码时使用非交互 `sudo -n`，支持远端 `NOPASSWD` 或有效认证缓存，需要密码则立即失败。私钥登录且远端要求密码时需配置 `sudoPassword`/`sudoPasswordRef`。su 始终要求独立的目标用户密码。
 
@@ -398,8 +395,6 @@ agentsshcli upload --no-cache --connection "<connectionName>" --local "./tmp/upl
 - `--timeout <ms>`: 总超时毫秒值，默认不限制（大文件允许长时间运行），与 `exec` 的默认 30s 不同
 - `--recursive`: 递归上传目录，保持相对路径；符号链接不跟随——指向目录的链接跳过（防循环），指向文件的链接上传其内容
 - `--json`: 输出结构化 JSON
-- `--no-cache`: 不复用连接，必须放在连接名或 `--connection` 前
-- `--cache-ttl <ms>`: 连接缓存空闲毫秒数，必须放在连接名或 `--connection` 前
 
 上传稳定性：
 
@@ -443,8 +438,6 @@ agentsshcli download --no-cache --connection "<connectionName>" --remote "/usr/l
 - `--timeout <ms>`: 总超时毫秒值，默认不限制（大文件允许长时间运行），与 `exec` 的默认 30s 不同
 - `--recursive`: 递归下载目录，保持相对路径；远端符号链接跳过
 - `--json`: 输出结构化 JSON
-- `--no-cache`: 不复用连接，必须放在连接名或 `--connection` 前
-- `--cache-ttl <ms>`: 连接缓存空闲毫秒数，必须放在连接名或 `--connection` 前
 
 下载稳定性：
 
@@ -487,7 +480,6 @@ agentsshcli --version
 
 - 参数重复时失败
 - 命名参数和位置参数不能混用同一字段
-- `--no-cache` 和 `--cache-ttl` 必须放在 `exec`、`upload`、`download` 后、连接名或 `--connection` 前
 - `timeout` 和 `cache-ttl` 必须是正整数毫秒值
 - `list` 不接受位置参数
 - `edit-config` / `stop-editor` 不接受 `--no-cache`、`--cache-ttl` 或位置参数；选择配置文件只使用 `--config <path>`

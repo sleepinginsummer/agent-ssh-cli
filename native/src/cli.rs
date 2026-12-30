@@ -26,6 +26,9 @@ fn daemon_client_config(global: &GlobalArgs) -> DaemonClientConfig {
     }
 }
 
+mod options;
+pub(crate) use options::wants_json;
+use options::Options;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -53,6 +56,7 @@ const HELP_AGENTSSHCLI: &str = r#"
   agentsshcli --version
 
 说明:
+  选项可放在子命令和位置参数前后，值紧跟选项。整条命令用引号包裹，-- 后只读位置参数。
   agent-ssh-cli Rust 原生入口。exec/upload/download 默认使用 Rust daemon 缓存 SSH 连接；传入 --no-cache 时才跳过缓存并直连。
 "#;
 
@@ -143,7 +147,7 @@ struct GlobalArgs {
     version: bool,
     no_cache: bool,
     cache_ttl_ms: Option<u64>,
-    args: Vec<String>,
+    options: Options,
 }
 
 #[derive(Debug)]
@@ -179,6 +183,7 @@ struct TransferArgs {
 }
 
 pub(crate) fn run(argv: Vec<String>) -> AppResult<()> {
+    let argv = options::command_first(argv)?;
     let Some((command, args)) = argv.split_first() else {
         print_help("agentsshcli")?;
         return Ok(());
@@ -187,7 +192,12 @@ pub(crate) fn run(argv: Vec<String>) -> AppResult<()> {
         "--help" | "-h" => print_help("agentsshcli"),
         "--version" | "-v" | "version" => print_version(),
         "help" => print_help(args.first().map(String::as_str).unwrap_or("agentsshcli")),
-        "init-config" => init_config(),
+        "init-config" => match args {
+            [] => init_config(),
+            [flag] if matches!(flag.as_str(), "--help" | "-h") => print_help("init-config"),
+            [flag] if matches!(flag.as_str(), "--version" | "-v") => print_version(),
+            _ => Err(AppError::new("init-config 仅支持 --help 或 --version")),
+        },
         "list" => run_list(args.to_vec()),
         "trust-host" => run_trust_host(args.to_vec()),
         "exec" => run_exec(args.to_vec()),
@@ -213,6 +223,7 @@ fn print_version() -> AppResult<()> {
 fn print_help(name: &str) -> AppResult<()> {
     let help = match name {
         "agentsshcli" => HELP_AGENTSSHCLI,
+        "init-config" => HELP_AGENTSSHCLI,
         "list" | "sshls" => HELP_LIST,
         "exec" | "sshx" => HELP_EXEC,
         "trust-host" => HELP_TRUST_HOST,
@@ -226,52 +237,24 @@ fn print_help(name: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn parse_global_args(argv: Vec<String>) -> AppResult<GlobalArgs> {
-    let mut args = argv.into_iter().peekable();
-    let mut config_path = default_config_path()?;
-    let mut help = false;
-    let mut version = false;
-    let mut no_cache = false;
-    let mut cache_ttl_ms = None;
-    let mut remaining = Vec::new();
-    // 扫描到第一个位置参数（非 - 开头的 token）为止：
-    // 全局参数（--no-cache/--cache-ttl/--config 等）可与子命令参数（--json/--timeout 等）
-    // 任意顺序混排，只需位于连接名之前；位置参数之后的 token 原样交给子命令解析器，
-    // 避免误吞命令内容中的同名 flag。
-    while let Some(current) = args.next() {
-        if !current.starts_with('-') {
-            remaining.push(current);
-            remaining.extend(args);
-            break;
-        }
-        match current.as_str() {
-            "--help" | "-h" => help = true,
-            "--version" | "-v" => version = true,
-            "--no-cache" => no_cache = true,
-            "--cache-ttl" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| AppError::new("--cache-ttl 缺少毫秒值"))?;
-                let ttl = normalize_positive_u64(&value, "cache-ttl 必须是正整数毫秒值")?;
-                cache_ttl_ms = Some(ttl);
-            }
-            "--config" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| AppError::new("--config 缺少路径"))?;
-                config_path = PathBuf::from(value);
-            }
-            // 未知 flag：保留给子命令解析器（如 --json/--timeout/--pty/--recursive）
-            _ => remaining.push(current),
-        }
-    }
+fn parse_global_args(argv: Vec<String>, allowed: &[&str]) -> AppResult<GlobalArgs> {
+    let mut options = Options::parse(argv, allowed)?;
+    let config_path = match options.values.remove("--config") {
+        Some(path) => PathBuf::from(path),
+        None => default_config_path()?,
+    };
+    let cache_ttl_ms = options
+        .values
+        .remove("--cache-ttl")
+        .map(|v| normalize_positive_u64(&v, "cache-ttl 必须是正整数毫秒值"))
+        .transpose()?;
     Ok(GlobalArgs {
         config_path,
-        help,
-        version,
-        no_cache,
+        help: options.flags.contains("--help"),
+        version: options.flags.contains("--version"),
+        no_cache: options.flags.contains("--no-cache"),
         cache_ttl_ms,
-        args: remaining,
+        options,
     })
 }
 
@@ -281,126 +264,6 @@ fn normalize_positive_u64(value: &str, message: &str) -> AppResult<u64> {
         return Err(AppError::new(message));
     }
     Ok(parsed)
-}
-
-fn take_option(args: &mut Vec<String>, names: &[&str]) -> AppResult<Option<String>> {
-    let indexes: Vec<usize> = args
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| names.contains(&item.as_str()).then_some(index))
-        .collect();
-    if indexes.len() > 1 {
-        return Err(AppError::new(format!("参数重复声明: {}", names[0])));
-    }
-    let Some(index) = indexes.first().copied() else {
-        return Ok(None);
-    };
-    let Some(value) = args.get(index + 1).cloned() else {
-        return Err(AppError::new(format!("{} 缺少参数值", args[index])));
-    };
-    if value.starts_with("--") {
-        return Err(AppError::new(format!("{} 缺少参数值", args[index])));
-    }
-    args.drain(index..=index + 1);
-    Ok(Some(value))
-}
-
-fn take_positional(args: &mut Vec<String>, field_name: &str) -> AppResult<Option<String>> {
-    if args.is_empty() {
-        return Ok(None);
-    }
-    let value = args.remove(0);
-    if value.starts_with("--") {
-        return Err(AppError::new(format!(
-            "{} 位置参数非法: {}",
-            field_name, value
-        )));
-    }
-    Ok(Some(value))
-}
-
-// 第一个位置参数（不以 - 开头的 token）的索引；全部是 flag 时返回 args.len()。
-fn positional_boundary(args: &[String]) -> usize {
-    args.iter()
-        .position(|item| !item.starts_with('-'))
-        .unwrap_or(args.len())
-}
-
-fn take_bool_flag(args: &mut Vec<String>, flag_name: &str) -> AppResult<bool> {
-    // 只解析第一个位置参数之前的 flag（本项目约定参数放在连接名前），
-    // 避免命令内容中的同名 token（如 --json）被误吞。
-    let boundary = positional_boundary(args);
-    let count = args[..boundary]
-        .iter()
-        .filter(|item| item.as_str() == flag_name)
-        .count();
-    if count > 1 {
-        return Err(AppError::new(format!("参数重复声明: {}", flag_name)));
-    }
-    if let Some(index) = args[..boundary].iter().position(|item| item == flag_name) {
-        args.remove(index);
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn take_bool_flag_pair(
-    args: &mut Vec<String>,
-    true_name: &str,
-    false_name: &str,
-) -> AppResult<Option<bool>> {
-    // 与 take_bool_flag 相同：只解析第一个位置参数之前的 flag。
-    let boundary = positional_boundary(args);
-    let true_count = args[..boundary]
-        .iter()
-        .filter(|item| item.as_str() == true_name)
-        .count();
-    let false_count = args[..boundary]
-        .iter()
-        .filter(|item| item.as_str() == false_name)
-        .count();
-    if true_count > 1 {
-        return Err(AppError::new(format!("参数重复声明: {}", true_name)));
-    }
-    if false_count > 1 {
-        return Err(AppError::new(format!("参数重复声明: {}", false_name)));
-    }
-    if true_count == 1 && false_count == 1 {
-        return Err(AppError::new(format!(
-            "{} 和 {} 只能选择一个",
-            true_name, false_name
-        )));
-    }
-    if let Some(index) = args[..boundary].iter().position(|item| item == true_name) {
-        args.remove(index);
-        return Ok(Some(true));
-    }
-    if let Some(index) = args[..boundary].iter().position(|item| item == false_name) {
-        args.remove(index);
-        return Ok(Some(false));
-    }
-    Ok(None)
-}
-
-fn ensure_no_mixed(
-    named: &Option<String>,
-    positional: &Option<String>,
-    field_name: &str,
-) -> AppResult<()> {
-    if named.is_some() && positional.is_some() {
-        return Err(AppError::new(format!(
-            "{} 同时使用了命名参数和位置参数，保留一种即可",
-            field_name
-        )));
-    }
-    Ok(())
-}
-
-fn ensure_no_unknown_options(args: &[String]) -> AppResult<()> {
-    if let Some(unknown) = args.iter().find(|item| item.starts_with("--")) {
-        return Err(AppError::new(format!("不支持的参数: {}", unknown)));
-    }
-    Ok(())
 }
 
 fn ensure_no_extra_positionals(args: &[String]) -> AppResult<()> {
@@ -414,7 +277,21 @@ fn ensure_no_extra_positionals(args: &[String]) -> AppResult<()> {
 }
 
 fn parse_execute_args(argv: Vec<String>) -> AppResult<ExecuteArgs> {
-    let global = parse_global_args(argv)?;
+    let mut global = parse_global_args(
+        argv,
+        &[
+            "--connection",
+            "--command",
+            "--command-file",
+            "--directory",
+            "--timeout",
+            "--json",
+            "--pty",
+            "--no-pty",
+            "--sudo",
+            "--su",
+        ],
+    )?;
     if global.help || global.version {
         return Ok(ExecuteArgs {
             global,
@@ -428,40 +305,45 @@ fn parse_execute_args(argv: Vec<String>) -> AppResult<ExecuteArgs> {
             json_output: false,
         });
     }
-    let mut args = global.args.clone();
-    // 先提取全部命名参数，再解析布尔参数（只识别位置参数之前的 flag），
-    // 避免命令内容中的同名 token（如 --json）被误吞。
-    let connection_option = take_option(&mut args, &["--connection", "-c"])?;
-    let command_option = take_option(&mut args, &["--command"])?;
-    let command_file = take_option(&mut args, &["--command-file"])?;
-    let directory = take_option(&mut args, &["--directory", "-d"])?;
-    let timeout_value = take_option(&mut args, &["--timeout", "-t"])?;
-    let json_output = take_bool_flag(&mut args, "--json")?;
-    let pty = take_bool_flag_pair(&mut args, "--pty", "--no-pty")?;
-    let sudo = take_bool_flag(&mut args, "--sudo")?;
-    let su = take_bool_flag(&mut args, "--su")?;
+    let options = &mut global.options;
+    let mut args = std::mem::take(&mut options.positional).into_iter();
+    let connection_option = options.values.remove("--connection");
+    let command_option = options.values.remove("--command");
+    let command_file = options.values.remove("--command-file");
+    let directory = options.values.remove("--directory");
+    let timeout_value = options.values.remove("--timeout");
+    let json_output = options.flags.contains("--json");
+    let pty = match (
+        options.flags.contains("--pty"),
+        options.flags.contains("--no-pty"),
+    ) {
+        (true, true) => return Err(AppError::new("--pty 和 --no-pty 只能选择一个")),
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    };
+    let sudo = options.flags.contains("--sudo");
+    let su = options.flags.contains("--su");
     let privilege = match (sudo, su) {
         (true, true) => return Err(AppError::new("--sudo 和 --su 只能选择一个")),
         (true, false) => Some(PrivilegeMode::Sudo),
         (false, true) => Some(PrivilegeMode::Su),
         (false, false) => None,
     };
-    let connection_positional = take_positional(&mut args, "connectionName")?;
-    let command_positional = take_positional(&mut args, "command")?;
-    ensure_no_mixed(&connection_option, &connection_positional, "connectionName")?;
-    ensure_no_mixed(&command_option, &command_positional, "command")?;
-    ensure_no_mixed(&command_file, &command_positional, "command")?;
     if command_option.is_some() && command_file.is_some() {
         return Err(AppError::new(
             "command 同时使用了 --command 和 --command-file，保留一种即可",
         ));
     }
-    ensure_no_unknown_options(&args)?;
-    ensure_no_extra_positionals(&args)?;
-    let connection_name = connection_option.or(connection_positional).ok_or_else(|| {
+    let connection_name = connection_option.or_else(|| args.next()).ok_or_else(|| {
         AppError::new("缺少必填参数 connectionName 或 command，使用 --help 查看说明")
     })?;
-    let command = command_option.or(command_positional).unwrap_or_default();
+    let command = if command_file.is_some() {
+        String::new()
+    } else {
+        command_option.or_else(|| args.next()).unwrap_or_default()
+    };
+    ensure_no_extra_positionals(args.as_slice())?;
     if command.is_empty() && command_file.is_none() {
         return Err(AppError::new(
             "缺少必填参数 connectionName 或 command，使用 --help 查看说明",
@@ -485,7 +367,17 @@ fn parse_execute_args(argv: Vec<String>) -> AppResult<ExecuteArgs> {
 }
 
 fn parse_transfer_args(argv: Vec<String>, mode: TransferMode) -> AppResult<TransferArgs> {
-    let global = parse_global_args(argv)?;
+    let mut global = parse_global_args(
+        argv,
+        &[
+            "--connection",
+            "--local",
+            "--remote",
+            "--timeout",
+            "--json",
+            "--recursive",
+        ],
+    )?;
     if global.help || global.version {
         return Ok(TransferArgs {
             global,
@@ -497,49 +389,22 @@ fn parse_transfer_args(argv: Vec<String>, mode: TransferMode) -> AppResult<Trans
             json_output: false,
         });
     }
-    let mut args = global.args.clone();
-    // 先提取全部命名参数，再解析布尔参数（只识别位置参数之前的 flag），
-    // 最后补位置参数，避免路径中的同名 token 被误吞。
-    let connection_named = take_option(&mut args, &["--connection", "-c"])?;
-    let timeout_value = take_option(&mut args, &["--timeout", "-t"])?;
-    // 命名参数始终按字面语义解析：--local 进本地字段，--remote 进远端字段。
-    // 两个子命令的差异只在位置参数顺序（见下方 take_positional 调用）。
-    let local_named = take_option(&mut args, &["--local", "-l"])?;
-    let remote_named = take_option(&mut args, &["--remote", "-r"])?;
-    let json_output = take_bool_flag(&mut args, "--json")?;
-    let recursive = take_bool_flag(&mut args, "--recursive")?;
-    // 位置参数按字段顺序解析：upload 为 connection → local → remote，
-    // download 为 connection → remote → local（与 CLI 语义一致），命名参数已占用时跳过。
-    let connection_name = match connection_named {
-        Some(name) => Some(name),
-        None => take_positional(&mut args, "connectionName")?,
-    };
+    let options = &mut global.options;
+    let mut args = std::mem::take(&mut options.positional).into_iter();
+    let timeout_value = options.values.remove("--timeout");
+    let json_output = options.flags.contains("--json");
+    let recursive = options.flags.contains("--recursive");
+    // 具名字段不占位置，剩余路径按传输方向依次补齐。
+    let mut field = |name: &str| options.values.remove(name).or_else(|| args.next());
+    let connection_name = field("--connection");
     let (local_path, remote_path) = match mode {
-        TransferMode::Upload => {
-            let local_path = match local_named {
-                Some(path) => Some(path),
-                None => take_positional(&mut args, "localPath")?,
-            };
-            let remote_path = match remote_named {
-                Some(path) => Some(path),
-                None => take_positional(&mut args, "remotePath")?,
-            };
-            (local_path, remote_path)
-        }
+        TransferMode::Upload => (field("--local"), field("--remote")),
         TransferMode::Download => {
-            let remote_path = match remote_named {
-                Some(path) => Some(path),
-                None => take_positional(&mut args, "remotePath")?,
-            };
-            let local_path = match local_named {
-                Some(path) => Some(path),
-                None => take_positional(&mut args, "localPath")?,
-            };
-            (local_path, remote_path)
+            let remote = field("--remote");
+            (field("--local"), remote)
         }
     };
-    ensure_no_unknown_options(&args)?;
-    ensure_no_extra_positionals(&args)?;
+    ensure_no_extra_positionals(args.as_slice())?;
     let Some(connection_name) = connection_name else {
         return Err(AppError::new("缺少必填参数，使用 --help 查看说明"));
     };
@@ -568,20 +433,16 @@ fn parse_transfer_args(argv: Vec<String>, mode: TransferMode) -> AppResult<Trans
 }
 
 fn run_list(argv: Vec<String>) -> AppResult<()> {
-    // list 没有位置参数，先取出分类选项，避免其值截断后续全局参数解析。
-    let mut argv = argv;
-    let group = take_option(&mut argv, &["--group"])?;
-    let tag = take_option(&mut argv, &["--tag"])?;
-    let global = parse_global_args(argv)?;
+    let mut global = parse_global_args(argv, &["--group", "--tag", "--json"])?;
+    let group = global.options.values.remove("--group");
+    let tag = global.options.values.remove("--tag");
     if global.help {
         return print_help("list");
     }
     if global.version {
         return print_version();
     }
-    let mut args = global.args.clone();
-    // 兼容 list --json 用法：当前 list 默认输出即为 JSON。
-    let _ = take_bool_flag(&mut args, "--json")?;
+    let args = global.options.positional;
     for (flag, value) in [("--group", &group), ("--tag", &tag)] {
         if value.as_ref().is_some_and(|value| value.trim().is_empty()) {
             return Err(AppError::new(format!("{} 不能为空", flag)));
@@ -624,7 +485,7 @@ fn run_list(argv: Vec<String>) -> AppResult<()> {
 }
 
 fn run_trust_host(argv: Vec<String>) -> AppResult<()> {
-    let global = parse_global_args(argv)?;
+    let mut global = parse_global_args(argv, &["--fingerprint"])?;
     if global.help {
         return print_help("trust-host");
     }
@@ -634,16 +495,16 @@ fn run_trust_host(argv: Vec<String>) -> AppResult<()> {
     if global.no_cache || global.cache_ttl_ms.is_some() {
         return Err(AppError::new("trust-host 不支持 daemon 缓存参数"));
     }
-    let mut args = global.args;
-    if args.first().is_none_or(|value| value != "--fingerprint") {
-        return Err(AppError::new("trust-host 必须在连接名前提供 --fingerprint"));
-    }
-    let fingerprint = take_option(&mut args, &["--fingerprint"])?
+    let fingerprint = global
+        .options
+        .values
+        .remove("--fingerprint")
         .ok_or_else(|| AppError::new("trust-host 必须提供 --fingerprint"))?;
-    ensure_no_unknown_options(&args)?;
-    let connection_name = take_positional(&mut args, "连接名")?
+    let mut args = global.options.positional.into_iter();
+    let connection_name = args
+        .next()
         .ok_or_else(|| AppError::new("trust-host 缺少连接名"))?;
-    ensure_no_extra_positionals(&args)?;
+    ensure_no_extra_positionals(args.as_slice())?;
     let mut configs = load_config(&global.config_path)?;
     // 目标机只握手取钥，不读取其凭据；通过跳板机时仍需解密跳板机凭据。
     resolve_jump_password_refs(&global.config_path, &mut configs, &connection_name)?;
@@ -653,18 +514,19 @@ fn run_trust_host(argv: Vec<String>) -> AppResult<()> {
 }
 
 fn editor_global_args(argv: Vec<String>, command: &str) -> AppResult<GlobalArgs> {
-    let global = parse_global_args(argv)?;
+    let global = parse_global_args(argv, &[])?;
+    let args = &global.options.positional;
     if global.no_cache || global.cache_ttl_ms.is_some() {
         return Err(AppError::new(format!(
             "agentsshcli {} 不支持 --no-cache 或 --cache-ttl",
             command
         )));
     }
-    if !global.args.is_empty() {
+    if !args.is_empty() {
         return Err(AppError::new(format!(
-            "agentsshcli {} 不接受位置参数: {}",
+            "{} 不接受位置参数: {}",
             command,
-            global.args.join(" ")
+            args.join(" ")
         )));
     }
     Ok(global)
@@ -693,17 +555,17 @@ fn run_stop_editor(argv: Vec<String>) -> AppResult<()> {
 }
 
 fn run_stop_daemon(argv: Vec<String>) -> AppResult<()> {
-    let global = parse_global_args(argv)?;
+    let global = parse_global_args(argv, &[])?;
     if global.help {
         return print_help("stop-daemon");
     }
     if global.version {
         return print_version();
     }
-    if !global.args.is_empty() {
+    if !global.options.positional.is_empty() {
         return Err(AppError::new(format!(
             "agentsshcli stop-daemon 不接受位置参数: {}",
-            global.args.join(" ")
+            global.options.positional.join(" ")
         )));
     }
     if request_stop_daemon(&global.config_path)? {
@@ -934,6 +796,51 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn missing_value_cannot_skip_separator_or_control_flags() {
+        for value in ["--", "--help", "--version", "-h", "-v", "--sudo"] {
+            let prefix =
+                options::command_first(strings(&["--config", value, "exec", "server", "id"]))
+                    .unwrap_err();
+            assert!(prefix.to_string().contains("--config 缺少参数值"));
+            let suffix =
+                parse_execute_args(strings(&["server", "id", "--config", value, "--json"]))
+                    .unwrap_err();
+            assert!(suffix.to_string().contains("--config 缺少参数值"));
+        }
+    }
+
+    #[test]
+    fn help_and_version_disable_execution_except_after_separator() {
+        for flag in ["--help", "-h", "--version", "-v"] {
+            for items in [
+                vec![flag, "exec", "server", "id"],
+                vec!["exec", "server", "id", flag],
+            ] {
+                let mut argv = options::command_first(strings(&items)).unwrap();
+                assert_eq!(argv.remove(0), "exec");
+                let parsed = parse_execute_args(argv).unwrap();
+                assert!(parsed.global.help || parsed.global.version);
+                assert!(parsed.command.is_empty());
+            }
+            let literal = parse_execute_args(strings(&["server", "--", flag])).unwrap();
+            assert_eq!(literal.command, flag);
+            assert!(!literal.global.help && !literal.global.version);
+        }
+    }
+
+    #[test]
+    fn json_error_mode_skips_values_and_literal_tail() {
+        assert!(wants_json(&strings(&["--group", "list", "list", "--json"])));
+        for items in [
+            vec!["exec", "--command", "--json"],
+            vec!["exec", "server", "--", "--json"],
+            vec!["upload", "-l", "--", "--json"],
+        ] {
+            assert!(!wants_json(&strings(&items)));
+        }
+    }
+
+    #[test]
     fn list_accepts_filter_values_before_global_and_boolean_flags() {
         let (_dir, path) = crate::test_support::write_config(
             r#"[{"name":"server","host":"host","username":"root","privateKey":"key","group":"生产环境","tags":["应用"]}]"#,
@@ -960,6 +867,17 @@ mod tests {
         ] {
             assert!(run_list(flags.into_iter().map(String::from).collect()).is_ok());
         }
+        run(strings(&[
+            "--group",
+            "生产环境",
+            "--json",
+            "list",
+            "--tag",
+            "应用",
+            "--config",
+            path.to_str().unwrap(),
+        ]))
+        .unwrap();
         for flags in [
             vec!["--group"],
             vec!["--tag", ""],
@@ -970,16 +888,15 @@ mod tests {
     }
 
     #[test]
-    fn trust_host_requires_fingerprint_before_connection() {
+    fn trust_host_requires_one_explicit_fingerprint() {
         let missing = run_trust_host(vec!["server".into()]).unwrap_err();
-        assert!(missing.to_string().contains("连接名前提供 --fingerprint"));
-        let misplaced = run_trust_host(vec![
-            "server".into(),
-            "--fingerprint".into(),
-            "SHA256:dummy".into(),
-        ])
-        .unwrap_err();
-        assert!(misplaced.to_string().contains("连接名前提供 --fingerprint"));
+        assert!(missing.to_string().contains("必须提供 --fingerprint"));
+        let parsed = parse_global_args(
+            strings(&["server", "--fingerprint", "SHA256:dummy"]),
+            &["--fingerprint"],
+        )
+        .unwrap();
+        assert_eq!(parsed.options.values["--fingerprint"], "SHA256:dummy");
         let duplicate = run_trust_host(vec![
             "--fingerprint".into(),
             "SHA256:dummy".into(),
@@ -1059,12 +976,33 @@ mod tests {
         assert_eq!(parsed.command, "pwd");
     }
 
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
-    fn parse_global_flag_after_positional_rejected() {
-        // 位置参数之后的全局 flag 不被吞掉，明确报错（避免误吞命令内容）。
-        let err = parse_execute_args(vec!["server".into(), "pwd".into(), "--no-cache".into()])
-            .unwrap_err();
-        assert!(err.to_string().contains("不支持的参数: --no-cache"));
+    fn exec_options_around_command_and_positionals() {
+        let mut argv = options::command_first(strings(&[
+            "--config",
+            "list",
+            "-t",
+            "42",
+            "--pty",
+            "exec",
+            "server",
+            "--json",
+            "echo --su --config",
+            "--no-cache",
+        ]))
+        .unwrap();
+        assert_eq!(argv.remove(0), "exec");
+        let parsed = parse_execute_args(argv).unwrap();
+        assert_eq!(parsed.global.config_path, PathBuf::from("list"));
+        assert_eq!(parsed.timeout_ms, 42);
+        assert_eq!(parsed.pty, Some(true));
+        assert!(parsed.global.no_cache && parsed.json_output);
+        assert_eq!(parsed.command, "echo --su --config");
+        assert_eq!(parsed.privilege, None);
     }
 
     #[test]
@@ -1076,26 +1014,101 @@ mod tests {
     }
 
     #[test]
-    fn parse_exec_rejects_flag_after_positional() {
-        // 位置参数（连接名/命令）之后的 flag 不再被静默吞掉，而是明确报错。
-        let err =
-            parse_execute_args(vec!["server".into(), "pwd".into(), "--json".into()]).unwrap_err();
-        assert!(err.to_string().contains("不支持的参数: --json"));
+    fn named_values_and_separator_are_opaque() {
+        let parsed = parse_execute_args(strings(&[
+            "-c",
+            "server",
+            "--cache-ttl",
+            "55",
+            "--",
+            "--sudo",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.command, "--sudo");
+        assert_eq!(parsed.privilege, None);
+        assert_eq!(parsed.global.cache_ttl_ms, Some(55));
+        let parsed = parse_execute_args(strings(&[
+            "--command",
+            "echo --json --no-cache",
+            "server",
+            "-d",
+            "a --pty",
+            "--su",
+        ]))
+        .unwrap();
+        assert!(!parsed.json_output && !parsed.global.no_cache);
+        assert_eq!(parsed.directory.as_deref(), Some("a --pty"));
+        assert_eq!(parsed.privilege, Some(PrivilegeMode::Su));
+        assert_eq!(parsed.pty, None);
     }
 
     #[test]
-    fn parse_transfer_rejects_flag_after_positional() {
-        let err = parse_transfer_args(
-            vec![
-                "server".into(),
-                "/tmp/a".into(),
-                "/tmp/b".into(),
-                "--json".into(),
-            ],
-            TransferMode::Upload,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("不支持的参数: --json"));
+    fn reject_ambiguous_or_invalid_arguments() {
+        for items in [
+            vec!["server", "id", "--sudo", "--su"],
+            vec!["--pty", "server", "id", "--no-pty"],
+            vec!["--config", "a", "server", "id", "--config", "b"],
+            vec!["-c", "a", "id", "--connection", "b"],
+            vec!["server", "id", "--no-cache", "--no-cache"],
+            vec!["server", "id", "--unknown"],
+            vec!["server", "id", "-x"],
+            vec!["server", "id", "--recursive"],
+            vec!["server", "id", "--timeout"],
+            vec!["server", "--command", "--sudo", "id"],
+            vec!["server", "--command", "-h"],
+            vec!["server", "id", "--config", "--json", "path"],
+            vec!["server", "id", "--command-file", "script"],
+            vec!["server", "--", "id", "--json"],
+        ] {
+            assert!(parse_execute_args(strings(&items)).is_err(), "{items:?}");
+        }
+        for cmd in ["__daemon", "__editor", "init-config", "--", "unknown"] {
+            assert!(options::command_first(strings(&["--json", cmd, "exec"])).is_err());
+        }
+    }
+
+    #[test]
+    fn transfer_options_preserve_paths_and_direction() {
+        for mode in [TransferMode::Upload, TransferMode::Download] {
+            let parsed = parse_transfer_args(
+                strings(&[
+                    "server",
+                    "a --json",
+                    "--recursive",
+                    "b",
+                    "--json",
+                    "-t",
+                    "9",
+                ]),
+                mode,
+            )
+            .unwrap();
+            assert!(parsed.json_output && parsed.recursive);
+            assert_eq!(parsed.timeout_ms, Some(9));
+            let expected = if mode == TransferMode::Upload {
+                ("a --json", "b")
+            } else {
+                ("b", "a --json")
+            };
+            assert_eq!(
+                (parsed.local_path.as_str(), parsed.remote_path.as_str()),
+                expected
+            );
+            let parsed = parse_transfer_args(
+                strings(&[
+                    "-l",
+                    "a --recursive",
+                    "--no-cache",
+                    "server",
+                    "--",
+                    "--json",
+                ]),
+                mode,
+            )
+            .unwrap();
+            assert_eq!(parsed.remote_path, "--json");
+            assert!(!parsed.json_output && !parsed.recursive);
+        }
     }
 
     #[test]

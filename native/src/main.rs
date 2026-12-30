@@ -96,7 +96,7 @@ static JSON_OUTPUT_MODE: AtomicBool = AtomicBool::new(false);
 fn main() {
     let argv: Vec<String> = env::args().skip(1).collect();
     // 预扫描 --json：参数解析阶段的错误也按 JSON 格式输出（解析成功后会以 parsed 为准覆盖）。
-    if argv.iter().any(|item| item == "--json") {
+    if cli::wants_json(&argv) {
         JSON_OUTPUT_MODE.store(true, Ordering::Relaxed);
     }
     if let Err(error) = cli::run(argv) {
