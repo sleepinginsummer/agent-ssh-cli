@@ -16,7 +16,7 @@
   <a href="https://github.com/sleepinginsummer/agent-ssh-cli/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome"></a>
 </p>
 
-[核心优势](#核心优势) · [AI 一键安装](#ai-一键安装) · [手动安装](#手动安装) · [配置](#配置) · [可视化配置](#可视化配置编辑器) · [卸载和清理](#卸载和清理) · [许可证](#许可证)
+[核心优势](#核心优势) · [AI 一键安装](#ai-一键安装) · [手动安装](#手动安装) · [配置与可视化 UI](#配置) · [卸载和清理](#卸载和清理) · [许可证](#许可证)
 
 中文 | [English](README_EN.md)
 
@@ -81,174 +81,65 @@ agentsshcli --help
 
 ## 配置
 
-初始化配置（格式参数和ssh-mcp-server一致）：
+不需要自己从零手搓 JSON，推荐使用下面两种最省心的方式：
 
-```bash
-mkdir -p ~/.agent-ssh-cli
-```
+### 方式一：打开可视化 UI 网页配置（推荐）
 
-编辑 `~/.agent-ssh-cli/config.json`，填写真实连接信息。默认配置文件也可以通过环境变量覆盖：
-
-可以通过以下环境变量修改配置地点
-```bash
-AGENT_SSH_CONFIG=/path/to/config.json
-```
-
-`agentsshcli list` 的 JSON 输出包含 `group` 和 `tags`，未设置时分别为 `null` 和 `[]`。使用 `agentsshcli list --group 生产环境` 或 `agentsshcli list --tag 应用` 精确筛选；同时传入两者时取交集，匹配区分大小写，无匹配时输出 `[]`。
-
-配置编辑器左侧可切换「全部 / 按分组 / 按标签」，分类可折叠，搜索支持名称、主机、用户名、分组和标签。在连接表单中选择或输入分组，输入标签后按 Enter 或点击「添加」，点击标签上的 × 移除；多标签连接会显示在各个标签分类下，编辑的是同一条连接。
-
-配置文件是数组，每一项是一台服务器：
-
-- `name`: 连接名，必须唯一
-- `group`: 可选的单层分组名，每个连接最多一个；省略或空白时显示为「未分组」
-- `tags`: 可选的标签字符串数组，例如 `["应用", "上海"]`；去除首尾空格、空项和重复项，保留大小写
-- `host`: SSH 主机地址
-- `username`: SSH 用户名
-- `password` / `passwordRef` / `privateKey`: 认证方式，密码、密码引用、私钥三类认证只能保留一种
-- `port`: SSH 端口，默认 `22`
-- `passphrase`: 私钥口令，仅配合 `privateKey` 使用
-- `socksProxy`: SOCKS5 代理地址，例如 `socks5://127.0.0.1:1080`；也可省略协议写成 `127.0.0.1:1080`
-- `jumpHost`: 跳板机连接名，填写配置文件中另一台机器的 `name`
-- `pty`: 是否分配伪终端，默认 `false`，也可通过 `exec --pty` 临时开启
-- `privilegeEnabled`: 是否允许该连接使用 `exec --sudo/--su`，默认 `false`
-- `sudoUser`: sudo 目标用户，默认 `root`；`sudoPassword`/`sudoPasswordRef` 保存当前 SSH 用户的 sudo 密码，未配置时可复用 SSH 密码
-- `suUser`: su 目标用户，默认 `root`；`suPassword`/`suPasswordRef` 必须独立配置目标用户密码
-- `maxOutputBytes`: 单次 `exec` 保留的输出上限（字节），默认 64MB；超限部分截断并在 `--json` 里标记 `"truncated": true`
-- `commandWhitelist`: 命令白名单正则数组
-- `commandBlacklist`: 命令黑名单正则数组
-
-`commandWhitelist` 和 `commandBlacklist` 使用 JavaScript `RegExp` 语法，不是 POSIX 正则；空白字符请写成 `\\s`，不要写 `[:space:]`。
-
-完整示例见 [example.config.json](example.config.json)。`~/.agent-ssh-cli/config.json` 保存真实连接信息。
-
-SSH 建连（含编辑器测试、跳板机、执行命令和文件传输）会按配置中的 `host` 与 `port` 核对本机 `~/.ssh/known_hosts`。未知或变化的服务器公钥会在发送 SSH 凭据前被拒绝，程序不会自动登记。首次连接时，向用户说明目标、收到的 SHA256 指纹和首次信任的风险；用户明确确认后即可运行 `agentsshcli trust-host --fingerprint 'SHA256:<用户确认的指纹>' '<连接名>'`，不强制要求独立核实；可用 `--config <path>` 指定配置。推荐通过服务器控制台或可信运维记录核实指纹；首次连接或网络探测返回的指纹可供用户确认，但本身不能证明服务器身份。命令通过同一连接路径读取目标机公钥，比对一致且无冲突记录才追加到 `known_hosts`（非 22 端口使用 `[host]:port`），不会认证目标机或执行命令。跳板机必须先经用户确认并登记才能连接目标机；已有不同公钥时不会覆盖，须先调查原因。
-
-推荐使用可视化配置编辑器管理连接和替换密码：运行 `agentsshcli edit-config`，在浏览器中修改后保存。新密码会加密写入配置目录下的 `secrets.json`，`config.json` 只保留 `passwordRef`。页面查看已保存密码时，明文由本机后端解密，只在页面短暂显示并于 15 秒后清除。测试连接遇到未知服务器公钥时，页面会弹出服务器地址与 SHA256 指纹；点击“信任并重试”后，后端重新比对指纹、登记到本机 `known_hosts` 并重新测试。取消不会登记，已有不同公钥不会提供覆盖授权；跳板机和目标机分别确认。
-
-为兼容旧配置，CLI 仍支持明文凭据的被动迁移：首次写入 `password` 后，执行 `exec`、`upload` 或 `download` 连接该服务器时，会生成本地 `secret.key`，把密码加密保存到 `secrets.json`，并将配置中的明文字段替换为 `passwordRef`。sudo/su 明文凭据采用相同规则，但只在首次使用对应 flag 时迁移，密文 key 分别为 `agentsshcli:<name>:sudo` 和 `agentsshcli:<name>:su`。提权必须显式设置 `privilegeEnabled: true`。
-
-### 可视化配置编辑器
-
-`edit-config` 在本机回环地址启动一个配置编辑页面，用于管理连接、分组标签、链路与认证、命令规则，并实时预览对应的 `config.json`：
-
-![可视化配置编辑器](docs/images/config-editor.png)
-
-启动默认配置对应的编辑器：
+运行一条命令，自动在本地浏览器打开可视化配置页面（仅监听 `127.0.0.1`，10 分钟无操作自动退出）：
 
 ```bash
 agentsshcli edit-config
 ```
 
-指定配置文件：
+![可视化配置编辑器](docs/images/config-editor.png)
 
-```bash
-agentsshcli edit-config --config /path/to/config.json
+在网页里直接填服务器、分组标签、跳板机、SOCKS5 代理、命令黑白名单和 sudo/su 提权开关，还能**一键测试连接**、弹窗确认 `known_hosts` 指纹，保存时密码会自动加密存进 `secrets.json`。
+
+### 方式二：直接让 AI 辅助配置
+
+安装好 Skill 后，你可以直接对 AI 说：
+
+```text
+帮我用 agentsshcli 配置一台新服务器（或者帮我打开 agentsshcli edit-config 网页，我自己在页面里填密码）。
 ```
 
-停止对应配置文件的编辑器服务：
+> 涉及登录密码或私钥口令时，建议让 AI 打开 `edit-config` 网页由你亲自填写，不要把明文密码直接发在聊天记录里。
 
-```bash
-agentsshcli stop-editor --config /path/to/config.json
-```
+### 手动编辑（可选）
 
-编辑器行为：
+默认配置文件路径为 `~/.agent-ssh-cli/config.json`（也可用 `AGENT_SSH_CONFIG` 环境变量或 `--config <path>` 指定），可先运行 `agentsshcli init-config` 生成模板，完整字段参考 [example.config.json](example.config.json)。
 
-- HTTP 服务只监听 `127.0.0.1`，启动后自动打开浏览器；访问 URL 的 fragment 中包含临时 token，不要复制到日志、工单或发给其他人。
-- 同一配置文件只启动一个编辑器服务；再次运行 `edit-config` 会打开现有页面。
-- 连续 10 分钟没有经过认证的有效 API 或真实页面输入时，服务自动退出并清理状态文件；旧 URL 随即失效。
-- 后端负责最终配置校验和并发 hash 检查；配置被其他进程修改时保存返回冲突，需要重新载入后再编辑。
-- JSON 面板支持“全局 / 当前连接”以及“预览 / 源码”；源码应用前仍会经过与表单一致的配置校验。
-- “测试连接”使用当前连接及其跳板机的页面草稿（含未保存的临时密码），验证 SSH 建连和认证后立即断开；不会保存配置或执行远端命令。单次最长等待 15 秒，同一时刻只运行一个测试。
-- 替换密码时只持久化加密后的 secret 和 `passwordRef`；复制连接不会复制密码引用或解密值。
-- 权限边界页可输入并查看 sudo / su 密码：首次输入按连接名生成独立引用，保存后同样只加密写入 `secrets.json`；未单独配置 sudo 密码时该字段提示执行 `--sudo` 时复用 SSH 密码，不展示登录密码。
-- 编辑器不提供连接级 PTY 开关，但会保留旧配置中的 `pty`；临时控制继续使用 `exec --pty` / `--no-pty`。
-- `stop-editor` 只停止本地配置编辑器，不会停止 SSH daemon、连接缓存或远端会话。
-
-参考配置
+最小示例：
 
 ```json
 [
   {
-    "name": "密码服务器",
+    "name": "prod-app",
+    "group": "生产环境",
+    "tags": ["应用"],
     "host": "192.0.2.10",
-    "port": 22,
-    "username": "root",
-    "password": "",
-    "passwordRef": "agentsshcli:密码服务器",
-    "jumpHost": "jump-server",
-    "commandBlacklist": [
-      "(^|[;&|()\\s])rm(\\s|$)",
-      "(^|[;&|()\\s])shutdown(\\s|$)",
-      "(^|[;&|()\\s])reboot(\\s|$)"
-    ]
-  },
-  {
-    "name": "jump-server",
-    "host": "198.51.100.20",
-    "port": 22,
-    "username": "ubuntu",
-    "privateKey": "/path/to/jump_key",
-    "passphrase": "******",
-    "socksProxy": "socks5://127.0.0.1:1080"
-  },
-  {
-    "name": "密钥服务器",
-    "host": "198.51.100.10",
     "port": 22,
     "username": "deploy",
     "privateKey": "/path/to/id_rsa",
-    "passphrase": "******",
-    "pty": false,
-    "maxOutputBytes": 67108864,
-    "commandWhitelist": [
-      "^pwd$",
-      "^ls(\\s|$)",
-      "^cat\\s+/var/log/app\\.log$"
-    ],
-    "commandBlacklist": [
-      "(^|[;&|()\\s])rm(\\s|$)",
-      "(^|[;&|()\\s])shutdown(\\s|$)",
-      "(^|[;&|()\\s])reboot(\\s|$)"
-    ]
+    "commandBlacklist": ["(^|[;&|()\\s])rm(\\s|$)"]
   }
 ]
 ```
 
-提权连接示例（需要使用时将开关设为 `true`）：
-
-```json
-{
-  "name": "业务服务器",
-  "host": "192.0.2.20",
-  "username": "operator",
-  "privateKey": "/path/to/id_rsa",
-  "privilegeEnabled": true,
-  "sudoUser": "root",
-  "sudoPassword": "当前 SSH 用户的 sudo 密码",
-  "suUser": "oracle",
-  "suPassword": "oracle 用户密码"
-}
-```
+**常用命令速查：**
 
 ```bash
-agentsshcli exec --sudo 业务服务器 "systemctl status app"
-agentsshcli exec --su 业务服务器 "id && pwd"
+agentsshcli list                              # 查看全部连接（支持 --group / --tag 筛选）
+agentsshcli exec prod-app "pwd"               # 执行命令（支持 --sudo / --su / --pty / --json）
+agentsshcli upload prod-app ./dist /srv/app   # 上传（支持 --recursive 和断点续传）
+agentsshcli download prod-app /var/log/a.log ./a.log
+agentsshcli stop-editor                       # 关闭本地配置编辑器
+agentsshcli stop-daemon                       # 停止后台 SSH 连接缓存
 ```
 
-`--sudo` 和 `--su` 互斥。两种模式都只支持非交互命令，密码发送后会关闭远端 stdin；目标命令不能继续读取 stdin。sudo 会优先使用独立 sudo 凭据，缺失时复用 SSH 密码；没有可用密码时使用 `sudo -n`，支持远端 `NOPASSWD` 或有效的 sudo 认证缓存。远端仍要求密码时会立即返回错误，不等待输入。私钥登录且远端要求密码时，需配置独立 sudo 凭据。
-
-su 不支持 `-P/--pty` 且报 `standard in must be a tty` 时，CLI 会自动分配 SSH 伪终端，等待密码提示后发送凭据，兼容旧版 coreutils su。终端认证再次索要密码时会返回认证失败，避免一直等到总超时。sudoers 未授权的命令仍会被远端拒绝。
-
-测试命令
-
-```bash
-agentsshcli list
-agentsshcli exec --no-cache 密码服务器 "pwd"
-agentsshcli exec --pty 密码服务器 "tty"
-agentsshcli exec 密码服务器 --command-file ./script.sh --timeout 60000
-```
-完成安装!
+**安全说明：**
+- 首次连陌生服务器会核对 `~/.ssh/known_hosts`，不自动信任；可在编辑页点「信任并重试」，或确认指纹后执行 `agentsshcli trust-host --fingerprint 'SHA256:...' '<连接名>'`。
+- 密码不会以明文留在配置文件里，保存或首次连接时自动加密迁移到 `secrets.json`。
 
 ## 卸载和清理
 

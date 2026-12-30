@@ -16,7 +16,7 @@ Visual Config UI · Native Rust Speed · Persistent SSH Daemon · Resumable Tran
   <a href="https://github.com/sleepinginsummer/agent-ssh-cli/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome"></a>
 </p>
 
-[Key Highlights](#key-highlights) · [AI One-Click Install](#ai-one-click-installation) · [Manual Install](#manual-installation) · [Configuration](#configuration) · [Visual Config](#visual-configuration-editor) · [Uninstall](#uninstall-and-cleanup) · [License](#license)
+[Key Highlights](#key-highlights) · [AI One-Click Install](#ai-one-click-installation) · [Manual Install](#manual-installation) · [Configuration & Web UI](#configuration) · [Uninstall](#uninstall-and-cleanup) · [License](#license)
 
 [中文](README.md) | English
 
@@ -79,143 +79,65 @@ Open [SKILL.md](SKILL.md) and add it to the agent.
 
 ## Configuration
 
-Initialize the configuration. The format parameters are compatible with ssh-mcp-server:
+You don't have to hand-write JSON from scratch — pick whichever way is easiest:
 
-```bash
-mkdir -p ~/.agent-ssh-cli
-```
+### Option 1: Open the Visual Web UI (Recommended)
 
-Edit `~/.agent-ssh-cli/config.json` and fill in the real connection information. The default configuration file path can also be overridden with an environment variable:
-
-You can change the configuration location with the following environment variable:
-```bash
-AGENT_SSH_CONFIG=/path/to/config.json
-```
-
-Use `agentsshcli list --group production` or `agentsshcli list --tag app` to filter connections. Combine both filters for their intersection; matching is case-sensitive. List output includes `group` and `tags`, with `null` and `[]` for uncategorized connections. The editor switches between all connections, groups, and tags, supports collapsible categories and classification search, and lets you select or enter a group and add/remove tags.
-The configuration file is an array, and each item represents one server:
-
-- `name`: Connection name, must be unique
-- `group`: Optional single-level connection group
-- `tags`: Optional string array; trims whitespace, removes empty entries and duplicates, and preserves case
-- `host`: SSH host address
-- `username`: SSH username
-- `password` / `passwordRef` / `privateKey`: Authentication method; keep exactly one authentication type among password, password reference, and private key
-- `port`: SSH port, defaults to `22`
-- `passphrase`: Private key passphrase, only used with `privateKey`
-- `socksProxy`: SOCKS5 proxy address, for example `socks5://127.0.0.1:1080`; the scheme can also be omitted as `127.0.0.1:1080`
-- `jumpHost`: Jump host connection name, must reference another `name` in the config file
-- `pty`: Whether to allocate a pseudo-terminal, defaults to `false`; it can also be enabled per command with `exec --pty`
-- `maxOutputBytes`: Cap on output kept for a single `exec` (bytes), 64MB by default; excess is truncated and flagged as `"truncated": true` in `--json`
-- `commandWhitelist`: Command whitelist regular expression array
-- `commandBlacklist`: Command blacklist regular expression array
-
-`commandWhitelist` and `commandBlacklist` use JavaScript `RegExp` syntax, not POSIX regular expressions. Write whitespace as `\\s`; do not use `[:space:]`.
-
-See the full example in [example.config.json](example.config.json). Store real connection information in `~/.agent-ssh-cli/config.json`.
-
-Every SSH connection (including editor tests, jump hosts, commands, and transfers) checks the server key against the local `~/.ssh/known_hosts` entry for its configured `host` and `port`. Unknown or changed keys are rejected before SSH credentials are sent and are never added automatically. When the editor encounters an unknown key, it displays the server address and SHA256 fingerprint in a confirmation dialog. “Trust and retry” checks the fingerprint again, records it in the local `known_hosts`, and retries the test. Cancelling records nothing; existing different keys cannot be overwritten. Jump hosts and target servers require separate confirmation. First-time trust carries a server impersonation risk; verifying the fingerprint through a trusted channel is recommended. The CLI also supports explicit confirmation with `agentsshcli trust-host --fingerprint 'SHA256:<confirmed fingerprint>' '<connection name>'`. For non-default ports, entries use the `[host]:port` format.
-
-To reduce password leakage from configuration files, password authentication is passively encrypted the first time that server is used: after you write a plaintext `password`, the next `exec`, `upload`, or `download` for that server encrypts the password into `secrets.json` under the config directory, creates a local `secret.key`, then writes the config back with an empty `password` and a `passwordRef`. Later runs decrypt through `passwordRef`. To change the password, replace the empty `password` with the new plaintext password; the next connection overwrites the old encrypted value.
-
-Use `exec --sudo` or `exec --su` with `privilegeEnabled: true` for non-interactive privilege escalation. Sudo uses dedicated credentials first, then the SSH password. If no password is available, it uses `sudo -n` to support remote `NOPASSWD` policies or a valid authentication cache; commands that require a password fail immediately without prompting. Su requires a dedicated target-user password.
-
-Reference configuration
-
-```json
-[
-  {
-    "name": "password-server",
-    "host": "192.0.2.10",
-    "port": 22,
-    "username": "root",
-    "password": "",
-    "passwordRef": "agentsshcli:password-server",
-    "jumpHost": "jump-server",
-    "commandBlacklist": [
-      "(^|[;&|()\\s])rm(\\s|$)",
-      "(^|[;&|()\\s])shutdown(\\s|$)",
-      "(^|[;&|()\\s])reboot(\\s|$)"
-    ]
-  },
-  {
-    "name": "jump-server",
-    "host": "198.51.100.20",
-    "port": 22,
-    "username": "ubuntu",
-    "privateKey": "/path/to/jump_key",
-    "passphrase": "******",
-    "socksProxy": "socks5://127.0.0.1:1080"
-  },
-  {
-    "name": "key-server",
-    "host": "198.51.100.10",
-    "port": 22,
-    "username": "deploy",
-    "privateKey": "/path/to/id_rsa",
-    "passphrase": "******",
-    "pty": false,
-    "maxOutputBytes": 67108864,
-    "commandWhitelist": [
-      "^pwd$",
-      "^ls(\\s|$)",
-      "^cat\\s+/var/log/app\\.log$"
-    ],
-    "commandBlacklist": [
-      "(^|[;&|()\\s])rm(\\s|$)",
-      "(^|[;&|()\\s])shutdown(\\s|$)",
-      "(^|[;&|()\\s])reboot(\\s|$)"
-    ]
-  }
-]
-```
-
-Test command
-
-```bash
-agentsshcli list
-agentsshcli exec --no-cache password-server "pwd"
-agentsshcli exec --pty password-server "tty"
-agentsshcli exec password-server --command-file ./script.sh --timeout 60000
-```
-
-### Visual Configuration Editor
-
-`edit-config` serves a configuration editor on the loopback address for managing connections, groups and tags, routes and authentication, and command rules, with a live preview of `config.json`:
-
-![Visual configuration editor](docs/images/config-editor.png)
-
-Start the editor for the default configuration:
+Run one command to launch a local browser editor (listens on `127.0.0.1` only, exits automatically after 10 minutes of inactivity):
 
 ```bash
 agentsshcli edit-config
 ```
 
-Use a specific configuration file:
+![Visual configuration editor](docs/images/config-editor.png)
 
-```bash
-agentsshcli edit-config --config /path/to/config.json
+Fill in servers, groups, tags, jump hosts, SOCKS5 proxies, command allowlists/blocklists, and sudo/su settings in the form. You can test connections with one click, confirm `known_hosts` fingerprints in a dialog, and passwords are automatically encrypted into `secrets.json`.
+
+### Option 2: Ask Your AI to Configure It
+
+Once `SKILL.md` is loaded, just tell your agent:
+
+```text
+Help me add a new server in agentsshcli (or open `agentsshcli edit-config` so I can enter the password in the web UI).
 ```
 
-Stop the editor serving that configuration file:
+> For passwords or key passphrases, prefer typing them in the `edit-config` web UI instead of pasting plaintext secrets into chat.
 
-```bash
-agentsshcli stop-editor --config /path/to/config.json
+### Manual Editing (Optional)
+
+Default config path: `~/.agent-ssh-cli/config.json` (override with `AGENT_SSH_CONFIG` or `--config <path>`). Run `agentsshcli init-config` to generate a starter file, or see [example.config.json](example.config.json) for all fields.
+
+Minimal example:
+
+```json
+[
+  {
+    "name": "prod-app",
+    "group": "production",
+    "tags": ["app"],
+    "host": "192.0.2.10",
+    "port": 22,
+    "username": "deploy",
+    "privateKey": "/path/to/id_rsa",
+    "commandBlacklist": ["(^|[;&|()\\s])rm(\\s|$)"]
+  }
+]
 ```
 
-Editor behavior:
+**Quick commands:**
 
-- The HTTP service only listens on `127.0.0.1` and opens the browser after startup; the URL fragment carries a temporary token, so do not copy it into logs, tickets, or chat.
-- One editor service per configuration file; running `edit-config` again reopens the existing page.
-- The service exits and clears its state file after 10 minutes without authenticated API calls or real page input; old URLs stop working immediately.
-- The backend performs the final validation and concurrent-hash check; saving returns a conflict when the file changed in another process, so reload before editing.
-- The JSON panel switches between global and current-connection scope plus preview and source views; applying source goes through the same validation as the form.
-- "Test connection" uses the current draft (including unsaved passwords) and the jump host, verifies SSH connect and authentication, then disconnects; it never saves the config or runs remote commands, waits at most 15 seconds, and runs one test at a time.
-- Passwords are only persisted as encrypted secrets plus `passwordRef`; duplicating a connection never copies password references or decrypted values.
-- The privilege page accepts and reveals separate sudo and su passwords; the first input generates a dedicated reference per connection and saving persists only the encrypted secret. Without a dedicated sudo secret the field states that `--sudo` reuses the SSH password instead of showing it.
-- `stop-editor` only stops the local configuration editor; it does not stop the SSH daemon, connection cache, or remote sessions.
+```bash
+agentsshcli list                              # List servers (supports --group / --tag)
+agentsshcli exec prod-app "pwd"               # Run command (supports --sudo / --su / --pty / --json)
+agentsshcli upload prod-app ./dist /srv/app   # Upload (supports --recursive and resume)
+agentsshcli download prod-app /var/log/a.log ./a.log
+agentsshcli stop-editor                       # Stop local config editor
+agentsshcli stop-daemon                       # Stop background SSH connection cache
+```
 
-Installation is complete.
+**Security notes:**
+- Host keys are checked against `~/.ssh/known_hosts` before auth; confirm unknown fingerprints in the UI or via `agentsshcli trust-host --fingerprint 'SHA256:...' '<name>'`.
+- Passwords are encrypted into `secrets.json` rather than kept in plaintext.
 
 ## Uninstall and Cleanup
 
