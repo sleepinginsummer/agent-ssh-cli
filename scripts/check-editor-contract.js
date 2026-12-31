@@ -325,6 +325,32 @@ dirtyContext.savedByItem.set(original, { ...original });
 assert.equal(dirtyContext.connectionChanged(original), false);
 original.host = "two";
 assert.equal(dirtyContext.connectionChanged(original), true);
+// 当前连接可引用同组跳板机，旁边未完成的新草稿不应锁住源码面板。
+vm.runInContext(`
+  let selected = 0, jsonScope = "current";
+  let connections = [
+    {name:"target", host:"host", username:"user", privateKey:"key", jumpHost:"jump"},
+    {name:"jump", host:"gateway", username:"user", privateKey:"key"},
+    {name:"draft", host:""}
+  ];
+  const jsonSource = {value:"unchanged", classList:{contains:()=>true}};
+  function jsonText() { return "unchanged"; }
+  function applySource() { return false; }
+  ${extractSection("    function parseAndValidateSource(", "    function renderJsonStatus(", "源码校验")}
+  ${extractSection("    function commitPendingJsonSource()", "    // JSON 解析会替换对象", "退出源码")}
+`, context);
+assert.equal(vm.runInContext("commitPendingJsonSource()", context), true);
+const checkSource = patch => {
+  context.patch = patch;
+  return vm.runInContext("parseAndValidateSource(JSON.stringify({...connections[0], ...patch})).ok", context);
+};
+assert.equal(checkSource({host:"edited"}), true);
+assert.equal(checkSource({name:"jump"}), false);
+assert.equal(checkSource({jumpHost:"missing"}), false);
+assert.equal(checkSource({port:"invalid"}), false);
+assert.equal(vm.runInContext("validateConnections(connections).ok", context), false);
+assert.equal(vm.runInContext('jsonScope = "all"; parseAndValidateSource(JSON.stringify(connections)).ok', context), false);
+assert.equal(vm.runInContext("commitPendingJsonSource()", context), true);
 // 编译整个页面脚本，并验证首次信任流程的关键异步边界。
 new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
 const trustFlowSource = extractSection("    function hostTrustRequest(", "    async function testConnection()", "主机信任流程");
