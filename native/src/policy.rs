@@ -2,6 +2,8 @@
 use crate::{AppError, AppResult};
 use tree_sitter::{Node, Parser};
 
+mod wrappers;
+
 const RULES: &[&str] = &[
     "rm",
     "shutdown",
@@ -17,6 +19,13 @@ const RULES: &[&str] = &[
 ];
 const MAX_DEPTH: usize = 16;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScriptPath {
+    pub(crate) path: String,
+    // 仅直接执行的文件可以按可执行文件识别，解释器读取的文件必须检查内容。
+    pub(crate) executable: bool,
+}
+
 pub(crate) fn validate_rules(blocked: &[String]) -> AppResult<()> {
     if blocked.iter().any(|rule| !RULES.contains(&rule.as_str())) {
         return Err(AppError::new("blockedCommands 包含未知的高危命令"));
@@ -29,6 +38,17 @@ pub(crate) fn preview(
     check_scripts: bool,
     command: &str,
 ) -> AppResult<Vec<String>> {
+    Ok(preview_files(blocked, check_scripts, command)?
+        .into_iter()
+        .map(|file| file.path)
+        .collect())
+}
+
+pub(crate) fn preview_files(
+    blocked: &[String],
+    check_scripts: bool,
+    command: &str,
+) -> AppResult<Vec<ScriptPath>> {
     if blocked.is_empty() {
         return Ok(Vec::new());
     }
@@ -40,7 +60,7 @@ pub(crate) fn preview(
         remaining: 2 * 1024 * 1024,
     };
     state.shell(command, 0)?;
-    if state.changed_dir && state.paths.iter().any(|path| !path.starts_with('/')) {
+    if state.changed_dir && state.paths.iter().any(|file| !file.path.starts_with('/')) {
         return Err(AppError::new(
             "切换目录后无法可靠定位相对脚本，请使用绝对路径",
         ));
@@ -51,7 +71,7 @@ pub(crate) fn preview(
 struct Check<'a> {
     blocked: &'a [String],
     check_scripts: bool,
-    paths: Vec<String>,
+    paths: Vec<ScriptPath>,
     changed_dir: bool,
     remaining: usize,
 }
@@ -59,6 +79,10 @@ struct Check<'a> {
 // None 表示含运行时展开。普通参数允许展开，命令名和需要读取的脚本路径则必须可确定。
 type Word = Option<String>;
 fn literal(raw: &str) -> Word {
+    // 保留占位符以便拼接 parallel 模板，要求静态值的位置由 word 拒绝。
+    if raw == "{}" {
+        return Some(raw.to_owned());
+    }
     let mut chars = raw.chars().peekable();
     let mut out = String::new();
     let mut quote = None;
@@ -92,6 +116,7 @@ fn word(words: &[Word], index: usize) -> AppResult<&str> {
     words
         .get(index)
         .and_then(Option::as_deref)
+        .filter(|value| *value != "{}")
         .ok_or_else(uncertain)
 }
 fn base(path: &str) -> &str {
@@ -116,6 +141,14 @@ impl Check<'_> {
         let mut cursor = tree.walk();
         loop {
             let node = cursor.node();
+            if node.kind() == "variable_assignment" && self.check_scripts {
+                let raw = &source[node.byte_range()];
+                if let Some(value) = raw.strip_prefix("BASH_ENV=") {
+                    self.bash_env(&literal(value).ok_or_else(uncertain)?)?;
+                } else if raw.starts_with("BASH_ENV+=") || raw.starts_with("BASH_ENV[") {
+                    return Err(uncertain());
+                }
+            }
             if node.kind() == "command" {
                 self.inspect(node, source, depth).map_err(|e| {
                     AppError::new(format!("第 {} 行：{}", node.start_position().row + 1, e))
@@ -171,17 +204,35 @@ impl Check<'_> {
         Ok(())
     }
 
-    fn script(&mut self, path: &str) -> AppResult<()> {
+    fn bash_env(&mut self, path: &str) -> AppResult<()> {
+        // Bash 加载前还会再次展开变量和命令替换，包括赋值时用单引号保护的内容。
+        if self.check_scripts && !path.is_empty() {
+            if path.contains(['$', '`']) {
+                return Err(uncertain());
+            }
+            self.script(path, false)?;
+        }
+        Ok(())
+    }
+
+    fn script(&mut self, path: &str, executable: bool) -> AppResult<()> {
         if self.check_scripts {
             if path.is_empty() || path == "-" || path.contains(['\r', '\n']) {
                 return Err(uncertain());
             }
-            self.paths.push(path.to_owned());
+            self.paths.push(ScriptPath {
+                path: path.to_owned(),
+                executable,
+            });
         }
         Ok(())
     }
 
     fn command(&mut self, words: &[Word], depth: usize) -> AppResult<()> {
+        self.wrapped(words, depth, false)
+    }
+
+    fn wrapped(&mut self, words: &[Word], depth: usize, from_xargs: bool) -> AppResult<()> {
         if depth > MAX_DEPTH {
             return Err(uncertain());
         }
@@ -192,7 +243,20 @@ impl Check<'_> {
         if name.starts_with("mkfs.") {
             self.deny("mkfs")?;
         }
+        if path.contains('/')
+            || [".sh", ".bash", ".zsh", ".ksh"]
+                .iter()
+                .any(|ext| path.ends_with(ext))
+        {
+            self.script(path, true)?;
+        }
         match name {
+            "at" | "batch" => return Err(uncertain()),
+            "taskset" | "setpriv" | "chrt" | "strace" | "unbuffer" | "systemd-run" | "nsenter"
+            | "unshare" | "fakeroot" | "numactl" | "trap" | "alias" | "script" | "parallel"
+            | "ssh" | "runuser" => {
+                return self.special(name, args, depth, from_xargs);
+            }
             "cd" | "pushd" | "popd" => self.changed_dir = true,
             "eval" => self.shell(
                 &args
@@ -203,7 +267,10 @@ impl Check<'_> {
                     .join(" "),
                 depth + 1,
             )?,
-            "source" | "." if self.check_scripts => self.script(word(args, 0)?)?,
+            "source" | "." if self.check_scripts => {
+                let first = word(args, 0)?;
+                self.script(if first == "--" { word(args, 1)? } else { first }, false)?;
+            }
             "sh" | "bash" | "dash" | "ksh" | "zsh" | "ash" | "su" => {
                 let mut i = 0;
                 while i < args.len() {
@@ -250,7 +317,7 @@ impl Check<'_> {
                 if !self.check_scripts {
                     return Ok(());
                 }
-                self.script(word(args, i)?)?;
+                self.script(word(args, i)?, false)?;
             }
             "find" => {
                 for (i, arg) in args.iter().enumerate() {
@@ -279,23 +346,18 @@ impl Check<'_> {
             "sudo" | "doas" | "env" | "command" | "builtin" | "exec" | "nohup" | "nice"
             | "timeout" | "xargs" | "busybox" | "time" | "setsid" | "stdbuf" | "ionice"
             | "chroot" | "flock" | "watch" => {
-                let rest = unwrap_command(name, args)?;
-                if rest.is_empty() && matches!(name, "env" | "xargs" | "command" | "exec" | "time")
+                let rest = unwrap_command(self, name, args)?;
+                // xargs 会把输入追加到参数末尾，不能让它补出下一级命令名。
+                if rest.is_empty()
+                    && (matches!(name, "xargs" | "exec")
+                        || (!from_xargs && matches!(name, "env" | "command" | "time")))
                 {
                     return Ok(());
                 }
                 if matches!(name, "flock" | "watch") && rest.len() == 1 {
                     return self.shell(word(rest, 0)?, depth + 1);
                 }
-                return self.command(rest, depth + 1);
-            }
-            _ if path.starts_with("./")
-                || path.starts_with("../")
-                || [".sh", ".bash", ".zsh", ".ksh"]
-                    .iter()
-                    .any(|ext| path.ends_with(ext)) =>
-            {
-                self.script(path)?
+                return self.wrapped(rest, depth + 1, from_xargs || name == "xargs");
             }
             _ => (),
         }
@@ -304,7 +366,11 @@ impl Check<'_> {
 }
 
 // 仅消费已经明确语义的选项，避免把选项值误当成被包装的程序。
-fn unwrap_command<'a>(name: &str, args: &'a [Word]) -> AppResult<&'a [Word]> {
+fn unwrap_command<'a>(
+    check: &mut Check<'_>,
+    name: &str,
+    args: &'a [Word],
+) -> AppResult<&'a [Word]> {
     let mut i = 0;
     while i < args.len() {
         let opt = word(args, i)?;
@@ -312,7 +378,10 @@ fn unwrap_command<'a>(name: &str, args: &'a [Word]) -> AppResult<&'a [Word]> {
             i += 1;
             break;
         }
-        if matches!(name, "sudo" | "env") && opt.contains('=') && !opt.starts_with('-') {
+        if name == "sudo" && opt.contains('=') && !opt.starts_with('-') {
+            if let Some(path) = opt.strip_prefix("BASH_ENV=") {
+                check.bash_env(path)?;
+            }
             i += 1;
             continue;
         }
@@ -339,6 +408,7 @@ fn unwrap_command<'a>(name: &str, args: &'a [Word]) -> AppResult<&'a [Word]> {
                     | "--max-args"
                     | "--max-procs"
             ),
+            "time" => matches!(opt, "-f" | "-o" | "--format" | "--output"),
             "timeout" => matches!(opt, "-s" | "-k" | "--signal" | "--kill-after"),
             "nice" => matches!(opt, "-n" | "--adjustment"),
             "ionice" => matches!(opt, "-c" | "-n"),
@@ -376,6 +446,17 @@ fn unwrap_command<'a>(name: &str, args: &'a [Word]) -> AppResult<&'a [Word]> {
             return Err(uncertain());
         }
         i += 1;
+    }
+    if name == "env" {
+        while i < args.len() {
+            let Some((key, value)) = word(args, i)?.split_once('=') else {
+                break;
+            };
+            if key == "BASH_ENV" {
+                check.bash_env(value)?;
+            }
+            i += 1;
+        }
     }
     if matches!(name, "timeout" | "chroot" | "flock") {
         i += 1;
@@ -468,6 +549,168 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn wrappers_preserve_command_positions() {
+        for prefix in [
+            "taskset -c 0",
+            "taskset 0x1",
+            "runuser -u root --",
+            "setpriv --reuid=1000 --clear-groups",
+            "chrt -f 42",
+            "strace -ff -o /tmp/log -e trace=file",
+            "unbuffer -p",
+            "systemd-run --user --scope -p MemoryMax=1G",
+            "nsenter -t 1 -m -u -i -n -p --",
+            "unshare -Ur --",
+            "fakeroot --",
+            "numactl --cpunodebind=0 -m 0",
+            "script -q --",
+            "parallel -j2",
+            "ssh -p 22 user@host",
+            "xargs -n1 env A=b time command --",
+        ] {
+            for command in ["rm", "/bin/rm", "sudo rm"] {
+                let cmd = format!("{prefix} {command} file");
+                assert!(
+                    check(&cmd).expect_err(&cmd).message.contains("黑名单 rm"),
+                    "{cmd}"
+                );
+            }
+            for command in ["git rm file", "docker rm app", "echo rm"] {
+                let cmd = format!("{prefix} {command}");
+                assert!(check(&cmd).is_ok(), "{cmd}");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_wrappers_preserve_each_configured_rule() {
+        for rule in RULES {
+            let blocked = [rule.to_string()];
+            for prefix in [
+                "taskset 1 env",
+                "runuser -u user -- unbuffer",
+                "ssh host",
+                "parallel -j 2",
+            ] {
+                let nested = format!("{prefix} {rule}");
+                for scripts in [false, true] {
+                    let err = preview(&blocked, scripts, &nested).expect_err(&nested);
+                    assert!(err.message.contains(rule), "{nested}: {err}");
+                    let data = format!("{prefix} echo {rule}");
+                    assert!(preview(&blocked, scripts, &data).is_ok(), "{data}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_shell_bodies_and_data() {
+        for cmd in [
+            "trap 'echo ok; rm x' EXIT",
+            "trap -- 'rm x' INT",
+            "script -qc 'rm x' /dev/null",
+            "script --command='rm x'",
+            "alias clean='rm -f'",
+            "alias a=ls b='sudo rm x'",
+            "runuser root -c 'rm x'",
+            "ssh host echo 'ok; rm x'",
+            "parallel rm {} ::: file",
+            "parallel 'rm {}' ::: file",
+            "nsenter --root rm x",
+            "xargs time -f '%e' rm x",
+            "env -- BASH_ENV=/init rm x",
+            "xargs -I {} env command rm {}",
+        ] {
+            assert!(
+                check(cmd).expect_err(cmd).message.contains("黑名单 rm"),
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "trap - EXIT",
+            "trap '' INT",
+            "trap 'echo rm' EXIT",
+            "alias",
+            "alias a='git rm'",
+            "script -qc 'echo rm' /dev/null",
+            "parallel echo {} ::: rm",
+            "parallel 'echo {}' ::: rm",
+            "ssh host 'docker rm app'",
+            "env",
+            "time",
+            "command",
+            "xargs",
+            "xargs echo rm",
+        ] {
+            assert!(check(cmd).is_ok(), "{cmd}");
+        }
+        for cmd in [
+            "xargs env",
+            "xargs time",
+            "xargs command",
+            "xargs sudo env A=b",
+            "xargs env time command --",
+            "at now",
+            "batch",
+            "ssh host '$cmd'",
+            "ssh host echo $arg",
+            "trap \"$cmd\" EXIT",
+            "alias a=$cmd",
+            "script -qc \"$cmd\"",
+            "script /tmp/log -qc 'rm x'",
+            "parallel ::: rm",
+            "parallel {} ::: rm",
+            "parallel sudo {} ::: rm",
+            "xargs -I {} {}",
+            "xargs time -f '%e'",
+            "xargs env -- BASH_ENV=/init",
+        ] {
+            assert!(check(cmd).is_err(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn script_paths_keep_execution_semantics() {
+        let cmd = "/bin/bash /a; /bin/ls; /usr/bin/taskset 1 ./tool.sh; source /b; env BASH_ENV=/c bash -c true; BASH_ENV='/d' bash -c true; export BASH_ENV=/e; BASH_ENV=/f";
+        let files = preview_files(&["rm".into()], true, cmd).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| (file.path.as_str(), file.executable))
+                .collect::<Vec<_>>(),
+            [
+                ("/bin/bash", true),
+                ("/a", false),
+                ("/bin/ls", true),
+                ("/usr/bin/taskset", true),
+                ("./tool.sh", true),
+                ("/b", false),
+                ("/c", false),
+                ("/d", false),
+                ("/e", false),
+                ("/f", false)
+            ]
+        );
+        assert_eq!(
+            check(cmd).unwrap(),
+            files.into_iter().map(|file| file.path).collect::<Vec<_>>()
+        );
+        assert!(preview(&["rm".into()], false, cmd).unwrap().is_empty());
+        for cmd in [
+            "BASH_ENV=$file bash -c true",
+            "env BASH_ENV=$file bash -c true",
+            "BASH_ENV='$HOME/init' bash -c true",
+            "export BASH_ENV=$(echo init)",
+            "BASH_ENV+=suffix",
+        ] {
+            assert!(check(cmd).is_err(), "{cmd}");
+        }
+        assert!(check("echo BASH_ENV=/data; BASH_ENV= bash -c true")
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn independent_rules_and_scripts() {
         for rule in RULES {
