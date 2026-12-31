@@ -106,6 +106,8 @@ struct DaemonState {
     active_requests: AtomicUsize,
     active_operations: AtomicUsize,
     stop_requested: AtomicBool,
+    // 主线程持有到监听端关闭。stop 回包必须在此之后，避免下一次调用误连旧进程。
+    listening: Mutex<()>,
 }
 
 // 在途请求计数守卫：Drop 时扣减，保证请求线程 panic 也不会让计数永久漏掉。
@@ -132,6 +134,7 @@ impl DaemonState {
             active_requests: AtomicUsize::new(0),
             active_operations: AtomicUsize::new(0),
             stop_requested: AtomicBool::new(false),
+            listening: Mutex::new(()),
         })
     }
 
@@ -770,6 +773,7 @@ pub(crate) fn run_daemon(argv: Vec<String>) -> AppResult<()> {
     let bound_config_path = path_absolute(&config_path)?;
     let state = Arc::new(DaemonState::new(&bound_config_path, &socket_path)?);
     listener.set_nonblocking(true)?;
+    let listening = state.listening.lock().unwrap();
     let mut last_activity_at = Instant::now();
     let interval = Duration::from_millis(DAEMON_POLL_INTERVAL_MS);
     let mut next_cleanup = last_activity_at + interval;
@@ -811,6 +815,7 @@ pub(crate) fn run_daemon(argv: Vec<String>) -> AppResult<()> {
     }
     drop(listener);
     let unlink_result = unlink_owned_socket(&socket_path, bound_socket);
+    drop(listening);
     state.wait_for_requests();
     state.close_all_connections();
     unlink_result
@@ -827,6 +832,7 @@ pub(crate) fn run_daemon(argv: Vec<String>) -> AppResult<()> {
     let listener = ListenerOptions::new().name(name).create_sync()?;
     let bound_config_path = path_absolute(&config_path)?;
     let state = Arc::new(DaemonState::new(&bound_config_path, &socket_path)?);
+    let listening = state.listening.lock().unwrap();
     loop {
         match listener.accept() {
             Ok(mut stream) => {
@@ -848,6 +854,7 @@ pub(crate) fn run_daemon(argv: Vec<String>) -> AppResult<()> {
         }
     }
     drop(listener);
+    drop(listening);
     state.wait_for_requests();
     state.close_all_connections();
     Ok(())
@@ -948,12 +955,13 @@ fn serve_connection<S: Read + Write>(
     });
     match response {
         Ok(Some(response)) => {
-            let stop = response.stop;
+            if response.stop {
+                state.request_stop();
+                // 主线程先释放监听锁，再等待本请求结束，两边不会互等。
+                drop(state.listening.lock().unwrap_or_else(|p| p.into_inner()));
+            }
             if let Err(error) = write_daemon_response(stream, &response) {
                 eprintln!("SSH 缓存进程写回包失败（客户端可能已断开）: {}", error);
-            }
-            if stop {
-                state.request_stop();
             }
         }
         // 客户端连上就断开（例如探活超时后放弃），没有请求需要处理，也不必回包。
