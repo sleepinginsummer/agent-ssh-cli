@@ -2,6 +2,7 @@
 
 mod http;
 mod process;
+mod rules;
 
 use self::http::{
     read_request, validate_origin, validate_token, write_json, write_json_error, write_response,
@@ -86,6 +87,9 @@ struct TestConnectionRequest {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EditorDefaults {
+    blocked_commands: Vec<String>,
+    check_scripts: bool,
+    // 仅供显式迁移，与 blocked_commands 按位置对应。
     command_blacklist: Vec<String>,
 }
 
@@ -280,6 +284,7 @@ fn dispatch_api(
         ("GET", "/api/config") => handle_config_read(config_path, defaults),
         ("POST", "/api/activity") => Ok(ApiAction::Json(serde_json::json!({"ok": true}))),
         ("POST", "/api/secrets/reveal") => handle_secret_reveal(&request.body, config_path),
+        ("POST", "/api/rules/test") => rules::test_rules(&request.body),
         ("POST", "/api/config") => handle_config_save(&request.body, config_path),
         ("POST", "/api/stop") => Ok(ApiAction::Stop(serde_json::json!({"ok": true}))),
         _ => {
@@ -503,7 +508,13 @@ mod tests {
     #[test]
     fn editor_defaults_have_a_typed_valid_contract() {
         let defaults = parse_editor_defaults().unwrap();
-        assert_eq!(defaults.command_blacklist.len(), 3);
+        assert_eq!(defaults.blocked_commands, ["rm", "shutdown", "reboot"]);
+        assert!(defaults.check_scripts);
+        crate::policy::validate_rules(&defaults.blocked_commands).unwrap();
+        assert_eq!(
+            defaults.command_blacklist.len(),
+            defaults.blocked_commands.len()
+        );
         assert!(defaults
             .command_blacklist
             .iter()
@@ -687,6 +698,27 @@ mod tests {
             route_response_with_outcome(stop, &path).1,
             ConnectionOutcome::Stop
         );
+    }
+
+    #[test]
+    fn rule_test_route_requires_token_and_works_without_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("absent.json");
+        let body = r#"{"command":"bash /tmp/sample.sh","blockedCommands":["rm"]}"#;
+        let request = format!(
+            "POST /api/rules/test HTTP/1.1\r\nHost: 127.0.0.1:{{port}}\r\nX-Editor-Token: test-token\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(), body
+        );
+        let denied = route_response(&request.replace("test-token", "wrong"), &path);
+        assert!(denied.starts_with("HTTP/1.1 403"));
+        let response = route_response(&request, &path);
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({"ok":true, "pendingScripts":["/tmp/sample.sh"]})
+        );
+        assert!(!path.exists());
     }
 
     #[test]

@@ -106,6 +106,8 @@ const formFields = new Map();
 function formElement() {
   return {
     value: "", checked: false, children: [], listeners: {},
+    classList: { add() {}, remove() {} },
+    append(...children) { this.children.push(...children); },
     matches: () => false,
     focus() {},
     setAttribute() {},
@@ -119,6 +121,7 @@ const formField = selector => {
 };
 const formContext = vm.createContext({
   $: formField,
+  ruleDefaults: defaults,
   document: { createElement: formElement },
   Option: function Option(text, value) { return { text, value }; },
   connections: [{ name: "server", host: "old-host", port: 22, username: "root", privateKey: "key", group: "华东\n生产", tags: ["华东\n生产"] }],
@@ -129,6 +132,7 @@ const formContext = vm.createContext({
 formContext.current = () => formContext.connections[0];
 vm.runInContext([
   validationSource, classificationSource, jsonCompareSource,
+  extractSection("// EDITOR_RULES_START", "// EDITOR_RULES_END", "命令规则"),
   extractSection("    function renderForm()", "    function renderConnectionRoute()", "表单加载"),
   extractSection("    function renderClassificationFields()", "    function renderJumpHosts()", "标签编辑"),
   extractSection("    function updateFromForm(", "    function validate()", "表单更新")
@@ -216,22 +220,83 @@ const defaultRules = defaults.commandBlacklist;
 if (!Array.isArray(defaultRules) || !defaultRules.length || defaultRules.some(rule => typeof rule !== "string")) {
   throw new Error("editor-defaults.json 的 commandBlacklist 必须是非空字符串数组");
 }
-for (const rule of defaultRules) {
-  new RegExp(rule);
+assert.deepEqual(defaults.blockedCommands, ["rm", "shutdown", "reboot"]);
+assert.equal(defaults.checkScripts, true);
+assert.equal(defaultRules.length, defaults.blockedCommands.length);
+for (const [index, rule] of defaultRules.entries()) {
+  // 迁移依赖逐字匹配及顺序，文档中的示例可以只列出部分规则。
+  assert.equal(rule, `(^|[;&|()\\s])${defaults.blockedCommands[index]}(\\s|$)`);
   const encodedRule = JSON.stringify(rule).slice(1, -1);
-  for (const document of ["README.md", "README_EN.md", "SKILL.md"]) {
-    const content = fs.readFileSync(path.join(root, document), "utf8");
-    if (!content.includes(encodedRule)) {
-      throw new Error(`${document} 缺少默认黑名单规则: ${rule}`);
-    }
-  }
-  const existsInExample = exampleConnections.some(connection =>
-    Array.isArray(connection.commandBlacklist) && connection.commandBlacklist.includes(rule)
-  );
-  if (!existsInExample) throw new Error(`example.config.json 缺少默认黑名单规则: ${rule}`);
+  assert.ok(exampleConnections.some(connection =>
+    connection.checkScripts && connection.blockedCommands?.includes(defaults.blockedCommands[index])
+  ), `example.config.json 缺少内置规则 ${defaults.blockedCommands[index]}`);
   if (html.includes(encodedRule)) {
     throw new Error(`editor.html 不得硬编码默认黑名单规则: ${rule}`);
   }
+}
+
+// 旧连接普通编辑不能开启规则或转换自定义表达式，预览差异也不能修改草稿。
+const runForm = code => vm.runInContext(code, formContext);
+const plain = value => JSON.parse(JSON.stringify(value));
+const legacy = formContext.current();
+const custom = ["  ^custom$ ", "a\nb", `${defaultRules[0]} `, "a\nb"];
+legacy.commandWhitelist = ["^ls", "^pwd$"];
+legacy.commandBlacklist = [defaultRules[1], ...custom];
+runForm('renderForm(); updateFromForm({target: $("#f-host")})');
+assert.ok(!Object.hasOwn(legacy, "blockedCommands") && !Object.hasOwn(legacy, "checkScripts"));
+assert.deepEqual(legacy.commandBlacklist, [defaultRules[1], ...custom]);
+assert.match(formField("#migration-diff").textContent, /shutdown/);
+assert.deepEqual(plain(runForm("newRules()")), { blockedCommands: defaults.blockedCommands, checkScripts: true });
+assert.equal(formField("#f-blockedCommands").children.length, 11);
+runForm("migrateRules()");
+assert.deepEqual(plain(legacy.blockedCommands), ["shutdown"]);
+assert.equal(legacy.checkScripts, true);
+assert.deepEqual(plain(legacy.commandBlacklist), custom);
+assert.deepEqual(legacy.commandWhitelist, ["^ls", "^pwd$"]);
+assert.equal(runForm("migrationPlan(current())"), null);
+legacy.commandBlacklist = [...defaultRules];
+legacy.blockedCommands = ["dd", "rm"];
+legacy.checkScripts = false;
+runForm("migrateRules()");
+assert.deepEqual(plain(legacy.blockedCommands), ["dd", ...defaults.blockedCommands]);
+assert.equal(legacy.checkScripts, false);
+assert.ok(!Object.hasOwn(legacy, "commandBlacklist"));
+runForm('for (const blocked of [...current().blockedCommands]) updateRules(current(), {dataset:{blocked},checked:false})');
+const savedRule = plain(runForm("ordered(current())"));
+assert.deepEqual(savedRule.blockedCommands, []);
+assert.equal(savedRule.checkScripts, false);
+for (const [fields, valid] of [
+  [{ blockedCommands: [], checkScripts: true }, true],
+  [{ blockedCommands: null }, false], [{ blockedCommands: "rm" }, false],
+  [{ checkScripts: null }, false]
+]) {
+  formContext.ruleInput = JSON.stringify([{ ...savedRule, ...fields }]);
+  assert.equal(runForm("validateConnections(JSON.parse(ruleInput)).ok"), valid);
+}
+const testCommand = formField("#rule-command");
+testCommand.value = "bash demo.sh";
+let finishRuleTest;
+formContext.apiRequest = (path, options) => {
+  assert.equal(path, "/api/rules/test");
+  assert.deepEqual(JSON.parse(options.body), { command: testCommand.value, blockedCommands: [], checkScripts: false, commandWhitelist: legacy.commandWhitelist, commandBlacklist: [] });
+  return new Promise(resolve => { finishRuleTest = resolve; });
+};
+const staleRuleTest = runForm("testRules()");
+runForm("renderForm()");
+finishRuleTest({ ok: true, pendingScripts: [] });
+await staleRuleTest;
+assert.equal(formField("#rule-result").textContent, "");
+assert.equal(formField("#test-rules").disabled, false);
+for (const [response, message] of [
+  [{ ok: true, pendingScripts: [] }, /本地规则通过/],
+  [{ ok: true, pendingScripts: ["demo.sh"] }, /尚需远端检查.*\ndemo\.sh/],
+  [{ ok: false, error: "命中黑名单" }, /命中黑名单/]
+]) {
+  testCommand.value = "bash demo.sh";
+  formContext.apiRequest = async () => response;
+  await runForm("testRules()");
+  assert.match(formField("#rule-result").textContent, message);
+  assert.deepEqual(plain(runForm("ordered(current())")), savedRule);
 }
 
 // 编译整个页面脚本，并验证首次信任流程的关键异步边界。
@@ -330,4 +395,4 @@ assert.equal(retiredContext.items[0].allowedLocalPaths, undefined);
 assert.equal(retiredContext.items[0].host, "h");
 assert.deepEqual(JSON.parse(JSON.stringify(retiredContext.items[1])), { name: "b" });
 assert.equal(vm.runInContext("stripRetiredFields(undefined)", retiredContext), undefined);
-console.log(`编辑器前端配置契约检查通过（${cases.length} 个样例，含主机信任流程与废弃字段剥离）`);
+console.log(`编辑器前端配置契约检查通过（${cases.length} 个样例，含命令规则、迁移、主机信任流程与废弃字段剥离）`);

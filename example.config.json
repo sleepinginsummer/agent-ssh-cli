@@ -9,11 +9,8 @@
     "password": "",
     "passwordRef": "agentsshcli:密码服务器",
     "jumpHost": "跳板机",
-    "commandBlacklist": [
-      "(^|[;&|()\\s])rm(\\s|$)",
-      "(^|[;&|()\\s])shutdown(\\s|$)",
-      "(^|[;&|()\\s])reboot(\\s|$)"
-    ]
+    "blockedCommands": ["rm", "shutdown", "reboot"],
+    "checkScripts": true
   },
   {
     "name": "跳板机",
@@ -40,11 +37,8 @@
       "^ls(\\s|$)",
       "^cat\\s+/var/log/app\\.log$"
     ],
-    "commandBlacklist": [
-      "(^|[;&|()\\s])rm(\\s|$)",
-      "(^|[;&|()\\s])shutdown(\\s|$)",
-      "(^|[;&|()\\s])reboot(\\s|$)"
-    ]
+    "blockedCommands": ["rm", "shutdown", "reboot"],
+    "checkScripts": true
   },
   {
     "name": "提权服务器",

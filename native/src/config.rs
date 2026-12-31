@@ -54,6 +54,9 @@ struct RawConnection {
     max_output_bytes: Option<u64>,
     command_whitelist: Option<Vec<String>>,
     command_blacklist: Option<Vec<String>>,
+    #[serde(default)]
+    blocked_commands: Vec<String>,
+    check_scripts: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +90,8 @@ pub(crate) struct Connection {
     max_output_bytes: Option<u64>,
     command_whitelist: Vec<PatternRule>,
     command_blacklist: Vec<PatternRule>,
+    pub(crate) blocked_commands: Vec<String>,
+    pub(crate) check_scripts: bool,
 }
 
 impl Connection {
@@ -122,6 +127,7 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 
 pub(crate) fn project_root() -> AppResult<PathBuf> {
     let exe = env::current_exe()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
     let mut current = exe.parent();
     while let Some(dir) = current {
         if dir.join("package.json").exists() && dir.join("example.config.json").exists() {
@@ -249,6 +255,7 @@ fn normalize_entry(entry: RawConnection, index: usize) -> AppResult<Connection> 
     validate_optional_refs(&entry, index, &endpoint.name)?;
     let privilege = normalize_privilege(&entry, index)?;
     let max_output_bytes = normalize_max_output_bytes(entry.max_output_bytes, index)?;
+    crate::policy::validate_rules(&entry.blocked_commands)?;
     Ok(Connection {
         name: endpoint.name,
         group: entry
@@ -276,6 +283,8 @@ fn normalize_entry(entry: RawConnection, index: usize) -> AppResult<Connection> 
         max_output_bytes,
         command_whitelist: ensure_regex_array(entry.command_whitelist, "commandWhitelist", index)?,
         command_blacklist: ensure_regex_array(entry.command_blacklist, "commandBlacklist", index)?,
+        blocked_commands: entry.blocked_commands,
+        check_scripts: entry.check_scripts.unwrap_or(true),
     })
 }
 
@@ -1339,26 +1348,94 @@ fn hash_bytes(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ConfigSnapshot {
-    modified: Option<SystemTime>,
+// 文件被原子替换时，长度、修改时间都可能不变。Unix 同时核对文件身份和状态变更时间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileVersion {
+    modified: SystemTime,
     len: u64,
-    pub(crate) hash: String,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: SystemTime,
 }
 
-impl ConfigSnapshot {
-    pub(crate) fn read(path: &Path) -> AppResult<Self> {
+impl FileVersion {
+    pub(crate) fn read(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
         let metadata = fs::metadata(path)?;
         Ok(Self {
-            modified: metadata.modified().ok(),
+            modified: metadata.modified()?,
             len: metadata.len(),
-            hash: hash_file(path)?,
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(windows)]
+            created: metadata.created()?,
         })
     }
 
+    fn optional(path: &Path) -> AppResult<Option<Self>> {
+        match Self::read(path) {
+            Ok(version) => Ok(Some(version)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfigSnapshot {
+    versions: [Option<FileVersion>; 3],
+    pub(crate) hash: String,
+    // 编辑器可只更新密文，配置和引用名都不变。文件不存在也属于独立状态。
+    secrets: Option<String>,
+    secret_key: Option<String>,
+}
+
+impl ConfigSnapshot {
+    fn versions(path: &Path) -> AppResult<[Option<FileVersion>; 3]> {
+        Ok([
+            Some(FileVersion::read(path)?),
+            FileVersion::optional(&secrets_path(path)?)?,
+            FileVersion::optional(&secret_key_path(path)?)?,
+        ])
+    }
+
+    pub(crate) fn read(path: &Path) -> AppResult<Self> {
+        let versions = Self::versions(path)?;
+        let snapshot = Self {
+            versions,
+            hash: hash_file(path)?,
+            secrets: optional_file_hash(&secrets_path(path)?)?,
+            secret_key: optional_file_hash(&secret_key_path(path)?)?,
+        };
+        if versions != Self::versions(path)? {
+            return Err(AppError::new("读取期间 SSH 配置或凭据发生变化，请重试"));
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) fn same_content(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.secrets == other.secrets && self.secret_key == other.secret_key
+    }
+
     pub(crate) fn metadata_matches(&self, path: &Path) -> AppResult<bool> {
-        let metadata = fs::metadata(path)?;
-        Ok(self.modified == metadata.modified().ok() && self.len == metadata.len())
+        if self.versions != Self::versions(path)? {
+            return Ok(false);
+        }
+        // Windows 的标准库元数据缺少 Unix ctime，时间戳被还原时仍需校验内容。
+        #[cfg(windows)]
+        return Ok(self.same_content(&Self::read(path)?));
+        #[cfg(not(windows))]
+        Ok(true)
+    }
+}
+
+fn optional_file_hash(path: &Path) -> AppResult<Option<String>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(hash_bytes(&bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -1388,21 +1465,28 @@ pub(crate) fn canonical_or_absolute(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
 }
 
+pub(crate) fn validate_patterns_only(connection: &Connection, command: &str) -> AppResult<()> {
+    check_patterns(&connection.command_whitelist, &connection.command_blacklist, command)
+}
+
 pub(crate) fn validate_command(connection: &Connection, command: &str) -> AppResult<()> {
-    if !connection.command_whitelist.is_empty()
-        && !connection
-            .command_whitelist
-            .iter()
-            .any(|item| item.regex.is_match(command))
-    {
-        return Err(AppError::new("命令未命中白名单，拒绝执行"));
-    }
-    if connection
-        .command_blacklist
-        .iter()
-        .any(|item| item.regex.is_match(command))
-    {
+    validate_patterns_only(connection, command)?;
+    crate::policy::preview(&connection.blocked_commands, connection.check_scripts, command)?;
+    Ok(())
+}
+
+pub(crate) fn validate_patterns(whitelist: &[String], blacklist: &[String], command: &str) -> AppResult<()> {
+    let allow = ensure_regex_array(Some(whitelist.to_vec()), "commandWhitelist", 0)?;
+    let deny = ensure_regex_array(Some(blacklist.to_vec()), "commandBlacklist", 0)?;
+    check_patterns(&allow, &deny, command)
+}
+
+fn check_patterns(allow: &[PatternRule], deny: &[PatternRule], command: &str) -> AppResult<()> {
+    if deny.iter().any(|item| item.regex.is_match(command)) {
         return Err(AppError::new("命令命中黑名单，拒绝执行"));
+    }
+    if !allow.is_empty() && !allow.iter().any(|item| item.regex.is_match(command)) {
+        return Err(AppError::new("命令未命中白名单，拒绝执行"));
     }
     Ok(())
 }
@@ -1515,6 +1599,23 @@ mod tests {
         assert!(err.to_string().contains("重复的连接名"));
     }
 
+    #[test]
+    fn built_in_policy_composes_with_existing_patterns() {
+        let raw = serde_json::from_str(r#"{
+            "name":"a","host":"127.0.0.1","username":"user","privateKey":"unused",
+            "blockedCommands":["rm"],"commandWhitelist":["^(grep|bash|echo) "],
+            "commandBlacklist":["private"]
+        }"#).unwrap();
+        let connection = normalize_entry(raw, 0).unwrap();
+        assert!(connection.check_scripts);
+        assert!(validate_command(&connection, "grep rm log").is_ok());
+        assert!(validate_patterns_only(&connection, "bash -c 'rm example'").is_ok());
+        assert!(validate_patterns_only(&connection, "echo private").is_err());
+        assert!(validate_patterns_only(&connection, "pwd").is_err());
+        assert!(validate_command(&connection, "bash -c 'rm example'").is_err());
+        assert!(validate_command(&connection, "echo private").is_err());
+        assert!(validate_command(&connection, "pwd").is_err());
+    }
     #[test]
     fn command_blacklist_blocks_matching_command() {
         let connection = normalize_entry(
@@ -1650,6 +1751,31 @@ mod tests {
             r#"[{"name":"server","host":"127.0.0.1","username":"root","password":"","passwordRef":"agentsshcli:server"}]"#,
         );
         assert!(!migrate_plain_password_for_connection(&path, "server").unwrap());
+    }
+
+    #[test]
+    fn snapshot_tracks_creation_rotation_and_removal_of_both_credential_files() {
+        let (_dir, path) = write_config("[]");
+        let original = ConfigSnapshot::read(&path).unwrap();
+        for file in [secrets_path(&path).unwrap(), secret_key_path(&path).unwrap()] {
+            fs::write(&file, b"first").unwrap();
+            let first = ConfigSnapshot::read(&path).unwrap();
+            assert!(!original.metadata_matches(&path).unwrap());
+            assert!(!original.same_content(&first));
+            // 编辑器可原子替换同长度文件，甚至保留原修改时间。
+            let replacement = file.with_extension("new");
+            fs::write(&replacement, b"other").unwrap();
+            let modified = fs::metadata(&file).unwrap().modified().unwrap();
+            File::options().write(true).open(&replacement).unwrap().set_modified(modified).unwrap();
+            fs::rename(replacement, &file).unwrap();
+            let rotated = ConfigSnapshot::read(&path).unwrap();
+            assert!(!first.metadata_matches(&path).unwrap());
+            assert!(!first.same_content(&rotated));
+            assert_eq!(original.hash, rotated.hash);
+            fs::remove_file(&file).unwrap();
+            assert!(!rotated.metadata_matches(&path).unwrap());
+            assert!(original.same_content(&ConfigSnapshot::read(&path).unwrap()));
+        }
     }
 
     #[test]

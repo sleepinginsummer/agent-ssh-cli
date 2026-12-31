@@ -142,3 +142,47 @@ mod tests {
         assert!(!command.contains("script"));
     }
 }
+
+#[cfg(test)]
+mod regression_invariants {
+    use super::*;
+
+    // 只解释两种安全片段：单引号内的原文、双引号内的单引号。绝不调用 shell。
+    fn decode_word(mut word: &str) -> String {
+        let mut original = String::new();
+        while !word.is_empty() {
+            if let Some(rest) = word.strip_prefix("\"'\"") {
+                original.push('\'');
+                word = rest;
+            } else {
+                let quoted = word.strip_prefix('\'').expect("发现未引用的字符");
+                let (text, rest) = quoted.split_once('\'').expect("引用未闭合");
+                original.push_str(text);
+                word = rest;
+            }
+        }
+        original
+    }
+
+    #[test]
+    fn privilege_modes_preserve_one_closed_stdin_command() {
+        let atoms = ["", "'", "\"", "\\", "\n", " $x", "`x`", ";", "中"];
+        for a in atoms {
+            for b in atoms {
+                for c in atoms {
+                    let cmd = format!("{a}{b}{c}");
+                    for (line, prefix, suffix) in [
+                        (su_command("app", &cmd), "su -c ", " app"),
+                        (su_pty_command("app", &cmd), "su -P -c ", " app"),
+                        (sudo_passwordless_command("app", &cmd), "sudo -n -u app -- sh -c ", ""),
+                        (sudo_command("app", &cmd, false), "sudo -S -p '' -u app -- sh -c ", ""),
+                        (sudo_command("app", &cmd, true), "sudo -S -p '__AGENTSSHCLI_SUDO_PASSWORD__' -u app -- sh -c ", ""),
+                    ] {
+                        let word = line.strip_prefix(prefix).unwrap().strip_suffix(suffix).unwrap();
+                        assert_eq!(decode_word(word), format!("exec </dev/null; {cmd}"), "{line:?}");
+                    }
+                }
+            }
+        }
+    }
+}

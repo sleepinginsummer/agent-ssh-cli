@@ -599,21 +599,19 @@ fn run_exec(argv: Vec<String>) -> AppResult<()> {
     )?;
     let connection = find_connection(&configs, &parsed.connection_name)?;
     let command = resolve_execute_command(&configs, &parsed)?;
-    validate_command(connection, &command)?;
-    let remote_command = match parsed.directory {
-        Some(ref directory) => command_with_directory(Some(directory), &command),
-        None => command.clone(),
-    };
     let output = if parsed.global.no_cache {
+        crate::config::validate_patterns_only(connection, &command)?;
         execute_remote_command(
             &configs,
             connection,
-            &remote_command,
+            command_with_directory(parsed.directory.as_deref(), &command),
             parsed.timeout_ms,
             resolve_pty(connection, parsed.pty),
             parsed.privilege,
         )?
     } else {
+        // 缓存模式下客户端和 daemon 各自检查，互不信任对方的分析结果。
+        validate_command(connection, &command)?;
         let response = request_daemon_execute(&DaemonExecRequest {
             client: daemon_client_config(&parsed.global),
             connection_name: parsed.connection_name.clone(),

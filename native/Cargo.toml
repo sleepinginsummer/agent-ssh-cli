@@ -12,6 +12,8 @@ libc = "0.2"
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 regex = "1"
+tree-sitter = "0.25.10"
+tree-sitter-bash = "0.25.1"
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }

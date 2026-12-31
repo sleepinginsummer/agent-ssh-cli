@@ -17,6 +17,9 @@ function getPlatformPackageBinary() {
   const packageName = `@agent-ssh-cli/${process.platform}-${process.arch}`;
   try {
     const packageJsonPath = require.resolve(`${packageName}/package.json`);
+    if (require(packageJsonPath).version !== require("../package.json").version) {
+      return undefined;
+    }
     return path.join(path.dirname(packageJsonPath), "bin", getExecutableName());
   } catch {
     return undefined;

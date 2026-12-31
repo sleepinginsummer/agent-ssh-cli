@@ -14,14 +14,16 @@
   },
   "files": [
     "bin/",
+    "scripts/optimize-bin.js",
     "docs/images/",
     "example.config.json",
     "README.md"
   ],
   "bin": {
-    "agentsshcli": "bin/agentsshcli.js"
+    "agentsshcli": "bin/launch"
   },
   "scripts": {
+    "postinstall": "node scripts/optimize-bin.js",
     "sync-version": "node scripts/sync-version.mjs",
     "version": "node scripts/sync-version.mjs",
     "test": "node --check bin/agentsshcli.js && node scripts/check-cfg-ports.js && node scripts/check-editor-contract.js && bash -n scripts/test-daemon-e2e.sh && cargo test --manifest-path native/Cargo.toml",

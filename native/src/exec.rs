@@ -9,6 +9,7 @@ use crate::privilege::{
     sudo_requires_tty, PrivilegeMode, SUDO_PROMPT_MARKER, SUDO_REQUIRE_TTY_PROBE, SU_PTY_PROBE,
 };
 use crate::runtime::run_with_timeout;
+use crate::script_check::ScriptCheck;
 use crate::ssh::{connect_russh, RusshClient};
 use crate::{AppError, AppResult};
 
@@ -207,6 +208,7 @@ async fn execute_remote_command_with_session_async(
     pty: bool,
     input: Option<CommandInput>,
     max_output_bytes: u64,
+    scripts: Option<&ScriptCheck>,
 ) -> AppResult<ExecOutput> {
     // 通道建立与 exec 请求失败时命令还没有下发到远端，标记 not_executed；
     // 其余错误（会话中断、写入 stdin 失败）远端可能已经执行过，不能重试。
@@ -223,6 +225,10 @@ async fn execute_remote_command_with_session_async(
                     connection.name, error
                 ))
             })?;
+    }
+    // 探测、分配 PTY 和 su 的第二次尝试都可能拉长检查与执行的间隔。
+    if let Some(scripts) = scripts {
+        scripts.recheck().await?;
     }
     channel.exec(true, remote_command).await.map_err(|error| {
         AppError::not_executed(format!("连接 {} 执行命令失败: {}", connection.name, error))
@@ -282,6 +288,7 @@ async fn sudo_needs_tty(
         false,
         None,
         DEFAULT_MAX_OUTPUT_BYTES,
+        None,
     )
     .await?;
     let value = sudo_requires_tty(&probe.stdout, &probe.stderr);
@@ -304,6 +311,7 @@ async fn su_supports_pty(
         false,
         None,
         DEFAULT_MAX_OUTPUT_BYTES,
+        None,
     )
     .await?;
     let value = probe.exit_code == 0;
@@ -317,6 +325,7 @@ async fn execute_sudo_command_async(
     remote_command: &str,
     pty: bool,
     probes: &ProbeCache,
+    scripts: Option<&ScriptCheck>,
 ) -> AppResult<ExecOutput> {
     let use_pty = pty || sudo_needs_tty(session, connection, probes).await?;
     let max_output_bytes = connection.max_output_bytes();
@@ -341,6 +350,7 @@ async fn execute_sudo_command_async(
         use_pty,
         input,
         max_output_bytes,
+        scripts,
     )
     .await
 }
@@ -359,6 +369,7 @@ async fn execute_su_command_async(
     connection: &Connection,
     remote_command: &str,
     probes: &ProbeCache,
+    scripts: Option<&ScriptCheck>,
 ) -> AppResult<ExecOutput> {
     let password = connection
         .su_password
@@ -374,6 +385,7 @@ async fn execute_su_command_async(
             false,
             Some(password_input(password, None)?),
             max_output_bytes,
+            scripts,
         )
         .await;
     }
@@ -391,6 +403,7 @@ async fn execute_su_command_async(
         false,
         Some(password_input(password, None)?),
         max_output_bytes,
+        scripts,
     )
     .await?;
     if !su_requires_tty(&output) {
@@ -405,6 +418,7 @@ async fn execute_su_command_async(
         true,
         Some(password_input(password, Some("Password:"))?),
         max_output_bytes,
+        scripts,
     )
     .await
 }
@@ -412,11 +426,28 @@ async fn execute_su_command_async(
 pub(crate) async fn execute_remote_command_with_privilege_async(
     session: &client::Handle<RusshClient>,
     connection: &Connection,
-    remote_command: &str,
+    request: RemoteCommand<'_>,
     pty: bool,
     privilege: Option<PrivilegeMode>,
     probes: &ProbeCache,
 ) -> AppResult<ExecOutput> {
+    // 直连、缓存连接及重连共用入口。先检查整条命令及所有依赖，再做提权探测。
+    let prepared = ScriptCheck::prepare(connection, request.command, request.directory).await?;
+    execute_prepared(session, prepared, pty, privilege, probes).await
+}
+
+async fn execute_prepared(
+    session: &client::Handle<RusshClient>,
+    prepared: crate::script_check::Prepared<'_>,
+    pty: bool,
+    privilege: Option<PrivilegeMode>,
+    probes: &ProbeCache,
+) -> AppResult<ExecOutput> {
+    let (connection, command, directory) = prepared.request();
+    let request = command_with_directory(directory, command);
+    let check = prepared.inspect(session).await?;
+    let scripts = check.as_ref();
+    let remote_command = &request.render();
     match privilege {
         None => {
             execute_remote_command_with_session_async(
@@ -426,14 +457,16 @@ pub(crate) async fn execute_remote_command_with_privilege_async(
                 pty,
                 None,
                 connection.max_output_bytes(),
+                scripts,
             )
             .await
         }
         Some(PrivilegeMode::Sudo) => {
-            execute_sudo_command_async(session, connection, remote_command, pty, probes).await
+            execute_sudo_command_async(session, connection, remote_command, pty, probes, scripts)
+                .await
         }
         Some(PrivilegeMode::Su) => {
-            execute_su_command_async(session, connection, remote_command, probes).await
+            execute_su_command_async(session, connection, remote_command, probes, scripts).await
         }
     }
 }
@@ -441,22 +474,21 @@ pub(crate) async fn execute_remote_command_with_privilege_async(
 async fn execute_remote_command_async(
     configs: &[Connection],
     connection: &Connection,
-    remote_command: &str,
+    remote_command: RemoteCommand<'_>,
     pty: bool,
     privilege: Option<PrivilegeMode>,
 ) -> AppResult<ExecOutput> {
+    // 直连先在本地拒绝违规命令，再建连；分析结果只供这次调用使用。
+    let prepared = ScriptCheck::prepare(
+        connection,
+        remote_command.command,
+        remote_command.directory,
+    )
+    .await?;
     let session = connect_russh(configs, connection).await?;
     // no-cache 路径每条命令都是新会话，探测缓存没有跨命令复用的意义。
     let probes = ProbeCache::default();
-    let result = execute_remote_command_with_privilege_async(
-        &session,
-        connection,
-        remote_command,
-        pty,
-        privilege,
-        &probes,
-    )
-    .await;
+    let result = execute_prepared(&session, prepared, pty, privilege, &probes).await;
     let _ = session
         .disconnect(Disconnect::ByApplication, "", "English")
         .await;
@@ -466,7 +498,7 @@ async fn execute_remote_command_async(
 pub(crate) fn execute_remote_command(
     configs: &[Connection],
     connection: &Connection,
-    remote_command: &str,
+    remote_command: RemoteCommand<'_>,
     timeout_ms: u64,
     pty: bool,
     privilege: Option<PrivilegeMode>,
@@ -477,13 +509,26 @@ pub(crate) fn execute_remote_command(
     )
 }
 
-// 组合远端命令：可选的目录切换前缀 + 命令本体。
-// 目录名必须按 shell 单引号转义：JSON 转义只处理引号/反斜杠，`$`、反引号落进
-// 双引号后仍会被 shell 展开，会静默 cd 到错误目录甚至在远端执行命令替换。
-pub(crate) fn command_with_directory(directory: Option<&str>, command: &str) -> String {
-    match directory {
-        Some(directory) => format!("cd -- {} && {}", shell_single_quote(directory), command),
-        None => command.to_string(),
+// 保留原始工作目录，避免检查时反向解析 shell 转义后的 cd 前缀。
+#[derive(Clone, Copy)]
+pub(crate) struct RemoteCommand<'a> {
+    directory: Option<&'a str>,
+    command: &'a str,
+}
+
+pub(crate) fn command_with_directory<'a>(
+    directory: Option<&'a str>,
+    command: &'a str,
+) -> RemoteCommand<'a> {
+    RemoteCommand { directory, command }
+}
+
+impl RemoteCommand<'_> {
+    fn render(self) -> String {
+        match self.directory {
+            Some(dir) => format!("cd -- {} && {}", shell_single_quote(dir), self.command),
+            None => self.command.to_string(),
+        }
     }
 }
 
@@ -492,6 +537,32 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn direct_policy_denial_precedes_connect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_dir, path) = crate::test_support::write_config(&format!(
+            r#"[{{"name":"test","host":"127.0.0.1","port":{},"username":"test","password":"test","blockedCommands":["rm"]}}]"#,
+            listener.local_addr().unwrap().port()
+        ));
+        let configs = crate::config::load_config(&path).unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            execute_remote_command_async(
+                &configs,
+                &configs[0],
+                command_with_directory(None, "bash -c 'rm x'"),
+                false,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert!(error.message.contains("rm"), "{error}");
+        assert!(tokio::time::timeout(Duration::from_millis(10), listener.accept()).await.is_err());
+    }
 
     #[test]
     fn only_explicit_su_terminal_error_requests_retry() {
@@ -516,15 +587,15 @@ mod tests {
     fn directory_is_shell_quoted_not_json_quoted() {
         // `$b` 在双引号里会被 shell 展开，必须单引号包裹。
         assert_eq!(
-            command_with_directory(Some("/tmp/a$b"), "ls"),
+            command_with_directory(Some("/tmp/a$b"), "ls").render(),
             "cd -- '/tmp/a$b' && ls"
         );
         // 反引号与内嵌单引号都不能逃出引用范围。
         assert_eq!(
-            command_with_directory(Some("/tmp/it's`id -u`"), "ls"),
+            command_with_directory(Some("/tmp/it's`id -u`"), "ls").render(),
             "cd -- '/tmp/it'\"'\"'s`id -u`' && ls"
         );
-        assert_eq!(command_with_directory(None, "ls"), "ls");
+        assert_eq!(command_with_directory(None, "ls").render(), "ls");
     }
 
     #[test]
@@ -561,6 +632,8 @@ mod tests {
         reject: bool,
         terminals: HashSet<russh::ChannelId>,
         waiting: HashSet<russh::ChannelId>,
+        channel: Option<russh::Channel<russh::server::Msg>>,
+        executions: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     fn finish(
@@ -582,10 +655,43 @@ mod tests {
 
         async fn channel_open_session(
             &mut self,
-            _: russh::Channel<russh::server::Msg>,
+            channel: russh::Channel<russh::server::Msg>,
             _: &mut russh::server::Session,
         ) -> Result<bool, Self::Error> {
+            self.channel = Some(channel);
             Ok(true)
+        }
+
+        async fn subsystem_request(
+            &mut self,
+            id: russh::ChannelId,
+            name: &str,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            assert_eq!(name, "sftp");
+            let channel = self.channel.take().unwrap();
+            assert_eq!(channel.id(), id);
+            session.channel_success(id)?;
+            let mut scripts = crate::script_check::tests::Scripts::default();
+            scripts
+                .0
+                .insert("/work/./x".into(), b"/path/file.sh".to_vec());
+            scripts
+                .0
+                .insert("/path/file.sh".into(), b"bash file".to_vec());
+            scripts
+                .0
+                .insert("/work/file".into(), b"source ./child".to_vec());
+            scripts.0.insert(
+                "/work/./child".into(),
+                b"# comment\nrm private-data".to_vec(),
+            );
+            scripts.0.insert("changed".into(), b"true".to_vec());
+            scripts.0.insert("ok".into(), b"true".to_vec());
+            scripts.0.insert("repeat".into(), "bash ok\n".repeat(32).into_bytes());
+            scripts.0.insert("cycle".into(), b"bash cycle".to_vec());
+            russh_sftp::server::run(channel.into_stream(), scripts).await;
+            Ok(())
         }
 
         async fn pty_request(
@@ -609,6 +715,8 @@ mod tests {
             data: &[u8],
             session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
+            self.executions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             session.channel_success(channel)?;
             let command = std::str::from_utf8(data).unwrap();
             if command == SU_PTY_PROBE {
@@ -689,6 +797,8 @@ mod tests {
                     ),
                 )
                 .unwrap();
+                let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let server_executions = executions.clone();
                 let server_task = tokio::spawn(async move {
                     let (stream, _) = listener.accept().await.unwrap();
                     russh::server::run_stream(
@@ -699,6 +809,8 @@ mod tests {
                             reject,
                             terminals: HashSet::new(),
                             waiting: HashSet::new(),
+                            channel: None,
+                            executions: server_executions,
                         },
                     )
                     .await
@@ -721,12 +833,44 @@ mod tests {
                 let connection = &mut connections[0];
                 connection.su_password = Some("test-password".into());
                 connection.sudo_password = Some("test-password".into());
+                connection.blocked_commands = vec!["rm".into()];
+                connection.check_scripts = true;
+                // 入口必须自行解析原命令。脚本检查失败不能触发探测，最终复核失败不能发送 exec。
+                for (command, reason, privilege) in [
+                    ("echo first && rm x", "rm", Some(mode)),
+                    ("bash ok && bash missing", "SFTP", Some(mode)),
+                    ("bash repeat", "文件数", Some(mode)),
+                    ("bash cycle", "循环", Some(mode)),
+                    ("bash ok && bash changed && bash changed", "检查后脚本已变更", None),
+                ] {
+                    let error = execute_remote_command_with_privilege_async(
+                        &client, connection, command_with_directory(None, command), false,
+                        privilege, &ProbeCache::default(),
+                    ).await.err().unwrap();
+                    assert!(error.message.contains(reason) && !error.is_not_executed(), "{error}");
+                    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+                }
+                // 检查最后一层脚本失败时，前置命令、sudo/su 探测也不能发出。
+                for privilege in [None, Some(mode)] {
+                    let error = execute_remote_command_with_privilege_async(
+                        &client,
+                        connection,
+                        command_with_directory(Some("/work"), "echo first && ./x"),
+                        false,
+                        privilege,
+                        &ProbeCache::default(),
+                    ).await.err().unwrap();
+                    assert!(error.message.contains("/work/./x -> /path/file.sh -> /work/file -> /work/./child"), "{error}");
+                    assert!(error.message.contains("第 2 行") && error.message.contains("rm"), "{error}");
+                    assert!(!error.message.contains("private-data") && !error.is_not_executed());
+                    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+                }
                 let output = tokio::time::timeout(
                     Duration::from_secs(3),
                     execute_remote_command_with_privilege_async(
                         &client,
                         connection,
-                        "id -u",
+                        command_with_directory(None, "id -u"),
                         true,
                         Some(mode),
                         &ProbeCache::default(),

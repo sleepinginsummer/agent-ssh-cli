@@ -88,7 +88,7 @@ struct DownloadTask {
 // 续传进度写入服务端 meta 的最小间隔，崩溃后最多回退这么多字节重传。
 const UPLOAD_PROGRESS_PERSIST_BYTES: u64 = 8 * 1024 * 1024;
 
-async fn open_sftp_session(
+pub(crate) async fn open_sftp_session(
     session: &client::Handle<RusshClient>,
     connection: &Connection,
 ) -> AppResult<SftpSession> {
@@ -1107,5 +1107,64 @@ mod tests {
             ..base.clone()
         };
         assert!(!upload_resume_meta_matches(&base, &changed));
+    }
+}
+
+#[cfg(test)]
+mod regression_invariants {
+    use super::*;
+    use crate::daemon::DaemonResponse;
+    use serde_json::json;
+
+    #[test]
+    fn resume_identity_and_legacy_progress_are_independent() {
+        // 用旧版落盘字段构造输入，避免新旧两端同时改名仍能通过往返测试。
+        for size in [0, 1, 65535, 65536, 65537, 8 << 20, u64::MAX] {
+            let legacy = json!({"fileSize": size, "modifiedMs": 42, "chunkBytes": 1048576});
+            let base: UploadResumeMeta = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(base.confirmed_bytes, 0);
+            assert_eq!(serde_json::to_value(&base).unwrap(), legacy);
+            for mask in 0..8 {
+                for progress in [0, size / 2, size, size.saturating_add(1)] {
+                    let mut wire = json!({
+                        "fileSize": size ^ (mask & 1),
+                        "modifiedMs": if mask & 2 == 0 { 42 } else { 43 },
+                        "chunkBytes": if mask & 4 == 0 { 1048576 } else { 65536 },
+                    });
+                    if progress != 0 {
+                        wire["confirmedBytes"] = json!(progress);
+                    }
+                    let other: UploadResumeMeta = serde_json::from_value(wire.clone()).unwrap();
+                    assert_eq!(other.confirmed_bytes, progress);
+                    assert_eq!(serde_json::to_value(&other).unwrap(), wire);
+                    assert_eq!(upload_resume_meta_matches(&base, &other), mask == 0, "{wire}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_output_cannot_change_frame_or_stop_signal() {
+        for text in ["stop", "", "\r\n", "\0中\n{\"stop\":true}", "尾部  \n"] {
+            for exit in [0, 1, u32::MAX] {
+                for stop in [false, true] {
+                    for truncated in [None, Some(false), Some(true)] {
+                        let mut wire = json!({"ok": true, "stdout": text, "stderr": text, "exit_code": exit});
+                        if stop {
+                            wire["stop"] = json!(true);
+                        }
+                        if let Some(flag) = truncated {
+                            wire["truncated"] = json!(flag);
+                        }
+                        let response: DaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+                        assert_eq!(response.exit_code, Some(exit));
+                        assert_eq!(response.truncated, truncated);
+                        let bytes = serde_json::to_vec(&response).unwrap();
+                        assert!(!bytes.contains(&b'\n'));
+                        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), wire);
+                    }
+                }
+            }
+        }
     }
 }

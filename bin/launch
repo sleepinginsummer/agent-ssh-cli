@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+// 禁用安装脚本或平台不支持直接启动时，保留原有 Node 入口。
+import { createRequire } from "node:module";
+const { bin } = createRequire(import.meta.url)("../package.json");
+await import(`./${Object.keys(bin)[0]}.js`);

@@ -730,7 +730,7 @@ mod tests {
                 let output = tokio::time::timeout(
                     Duration::from_secs(3),
                     crate::exec::execute_remote_command_with_privilege_async(
-                        &client, connection, command, false,
+                        &client, connection, crate::exec::command_with_directory(None, command), false,
                         Some(crate::privilege::PrivilegeMode::Sudo),
                         &crate::exec::ProbeCache::default(),
                     ),

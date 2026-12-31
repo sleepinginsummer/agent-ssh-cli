@@ -1,4 +1,6 @@
 {
+  "blockedCommands": ["rm", "shutdown", "reboot"],
+  "checkScripts": true,
   "commandBlacklist": [
     "(^|[;&|()\\s])rm(\\s|$)",
     "(^|[;&|()\\s])shutdown(\\s|$)",

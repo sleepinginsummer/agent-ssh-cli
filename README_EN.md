@@ -119,10 +119,13 @@ Minimal example:
     "port": 22,
     "username": "deploy",
     "privateKey": "/path/to/id_rsa",
-    "commandBlacklist": ["(^|[;&|()\\s])rm(\\s|$)"]
+    "blockedCommands": ["rm", "shutdown", "reboot"],
+    "checkScripts": true
   }
 ]
 ```
+
+New editor connections block `rm`, `shutdown` and `reboot` by default. Upgrade all clients before migrating legacy defaults. Custom regular expressions still match the full input. The editor checks text locally. With built-in rules enabled, `checkScripts` defaults to true and checks recognized Shell scripts over SFTP before execution. Unreadable or changed scripts are rejected. Prefer absolute paths. Static checks cannot guarantee runtime behavior, including aliases, other languages and file replacement after verification. Use server permissions to protect data. Transfers are unaffected.
 
 **Quick commands:**
 

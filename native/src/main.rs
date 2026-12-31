@@ -4,6 +4,8 @@ mod daemon;
 mod editor;
 mod exec;
 mod host_key;
+mod policy;
+mod script_check;
 mod privilege;
 mod runtime;
 mod ssh;

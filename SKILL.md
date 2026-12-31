@@ -25,15 +25,12 @@ description: 使用基于 SSH 的 CLI 安全操作远端服务器并管理本地
 - 不扫描网络或发现服务器，只使用配置文件中的连接
 - 不绕过配置中的命令限制
 
-命令黑白名单使用 JavaScript `RegExp` 语法，不是 POSIX 正则。空白字符要写成 `\\s`，不要写 `[:space:]`。例如：
+推荐在编辑器勾选高危命令。自定义黑白名单仍使用 Rust `regex` 对原始命令匹配。新连接默认配置如下。
 
 ```json
 {
-  "commandBlacklist": [
-    "(^|[;&|()\\s])rm(\\s|$)",
-    "(^|[;&|()\\s])shutdown(\\s|$)",
-    "(^|[;&|()\\s])reboot(\\s|$)"
-  ]
+  "blockedCommands": ["rm", "shutdown", "reboot"],
+  "checkScripts": true
 }
 ```
 
@@ -166,6 +163,7 @@ agentsshcli stop-editor [--config <path>]
 - `sudoUser`: sudo 目标用户，默认 `root`；`sudoPassword`/`sudoPasswordRef` 保存当前 SSH 用户的 sudo 密码，缺失时可复用 SSH 密码
 - `suUser`: su 目标用户，默认 `root`；`suPassword`/`suPasswordRef` 必须保存目标用户密码
 - `commandWhitelist` / `commandBlacklist`: 命令白/黑名单正则数组
+- `blockedCommands` 按命令位置拦截勾选的高危命令，缺省为空。`checkScripts` 默认开启，有内置规则时执行前通过 SFTP 只读检查可识别的 Shell 脚本。脚本无法确认时停止执行。旧连接需在编辑器中手动迁移旧默认正则。
 
 跳板机示例：
 

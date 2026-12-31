@@ -167,6 +167,13 @@
     input::placeholder, textarea::placeholder { color: #6e8091; }
     input[aria-invalid="true"] { border-color: var(--danger); box-shadow: 0 0 0 2px var(--danger-soft); }
     .mono { font-family: var(--font-mono); font-size: 10px; }
+    .rule-options { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+    .rule-options label { display: flex; gap: 5px; align-items: center; color: var(--ink); font-size: 11px; margin: 0; cursor: pointer; }
+    .rule-options input { width: 15px; min-height: 15px; margin: 0; accent-color: var(--accent); }
+    .rule-note { color: var(--muted); font-size: 11px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #migration summary { cursor: pointer; color: var(--accent); }
+    #rule-result { display: block; margin-top: 6px; color: var(--ink); }
+    #rule-result.failure { color: var(--danger); }
     .error { min-height: 11px; margin-top: 3px; color: var(--danger); font: 8px var(--font-mono); }
     .secret-control { display: grid; grid-template-columns: minmax(0, 1fr) 36px; }
     .secret-control input { border-radius: 6px 0 0 6px; }
@@ -404,11 +411,25 @@
               </div>
             </section>
             <section class="form-section">
-              <div class="section-title"><h2>命令规则</h2><button class="btn" id="add-default-blacklist" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>添加黑名单默认值</button></div>
+              <div class="section-title"><h2>命令规则</h2></div>
               <div class="fields">
-                <div class="field full"><label for="f-commandWhitelist">白名单</label><textarea class="mono" id="f-commandWhitelist" data-array="commandWhitelist" placeholder="^pwd$&#10;^ls(\\s|$)"></textarea></div>
-                <div class="field full"><label for="f-commandBlacklist">黑名单</label><textarea class="mono" id="f-commandBlacklist" data-array="commandBlacklist" placeholder="^dangerous-command(\\s|$)"></textarea></div>
+                <div class="field full"><span class="label" id="blocked-label">拦截高危命令</span><div class="rule-options" id="f-blockedCommands" role="group" aria-labelledby="blocked-label"></div></div>
+                <div class="field full rule-options"><label><input id="f-checkScripts" type="checkbox">执行前检查远端脚本内容（勾选高危命令后生效）</label></div>
+                <div class="field full" id="migration" hidden>
+                  <details><summary class="rule-note">检测到旧默认黑名单 · 查看迁移差异</summary>
+                    <p class="rule-note" id="migration-diff"></p>
+                    <button class="btn" type="button" id="migrate-rules">确认迁移到当前草稿</button>
+                  </details>
+                </div>
+                <div class="field full"><label for="f-commandWhitelist">白名单（每行一条正则）</label><textarea class="mono" id="f-commandWhitelist" data-array="commandWhitelist" placeholder="^pwd$&#10;^ls(\\s|$)"></textarea></div>
+                <div class="field full"><label for="f-commandBlacklist">黑名单（每行一条正则）</label><textarea class="mono" id="f-commandBlacklist" data-array="commandBlacklist" placeholder="^dangerous-command(\\s|$)"></textarea></div>
               </div>
+            </section>
+            <section class="form-section">
+              <div class="section-title"><h2>本地规则测试</h2><button class="btn" type="button" id="test-rules">测试规则</button></div>
+              <label for="rule-command">按当前草稿检查，不执行命令、不连接服务器、不读取脚本</label>
+              <textarea class="mono" id="rule-command" spellcheck="false" placeholder="输入待检查的命令"></textarea>
+              <output class="rule-note" id="rule-result" role="status"></output>
             </section>
           </div>
         </div>
@@ -459,7 +480,7 @@
       { name: "公网跳板机", host: "203.0.113.24", port: 2202, username: "ops", privateKey: "~/.ssh/ops_ed25519", socksProxy: "socks5://127.0.0.1:1080" },
       { name: "日志归档", host: "10.20.9.31", port: 22, username: "reader", privateKey: "~/.ssh/archive_rsa", privilegeEnabled: true, sudoUser: "root", sudoPasswordRef: "agentsshcli:日志归档:sudo", commandWhitelist: ["^ls(\\s|$)", "^cat\\s+/var/log/"] }
     ];
-    let defaultCommandBlacklist = [];
+    let ruleDefaults;
 
     let connections = structuredClone(seed);
     let selected = 0;
@@ -491,6 +512,7 @@
     let jsonScope = "all";
     const editorToken = new URLSearchParams(location.hash.slice(1)).get("t") || "";
     // EDITOR_VALIDATION_START：仅包含可在 Node VM 中执行的前端即时校验纯逻辑。
+    const commandOptions = ["rm", "shutdown", "reboot", "poweroff", "halt", "mkfs", "dd", "shred", "truncate", "unlink", "find -delete"];
     const FIELD_SCHEMA = [
       { key: "name", type: "string", required: "连接名称不能为空", unique: "连接名称必须唯一" },
       { key: "group", type: "string" },
@@ -510,13 +532,14 @@
       { key: "suUser", type: "string" },
       { key: "suPasswordRef", type: "string" },
       { key: "maxOutputBytes", type: "number" },
+      { key: "blockedCommands", type: "array", strict: true, validate: value => value?.some(command => !commandOptions.includes(command)) ? "高危命令选项无效" : "" },
+      { key: "checkScripts", type: "boolean", strict: true },
       { key: "commandWhitelist", type: "array" },
       { key: "commandBlacklist", type: "array" }
     ];
     const scalarFields = FIELD_SCHEMA.filter(field => field.type === "string" || field.type === "number");
     const booleanFields = FIELD_SCHEMA.filter(field => field.type === "boolean");
-    // 多行文本框只承载规则与路径；标签始终以数组保存，保留标签内部的换行。
-    const arrayFields = FIELD_SCHEMA.filter(field => field.type === "array" && field.key !== "tags");
+    const arrayFields = FIELD_SCHEMA.filter(field => ["commandWhitelist", "commandBlacklist"].includes(field.key));
     const knownFields = new Set(FIELD_SCHEMA.map(field => field.key));
 
     // EDITOR_RETIRED_FIELDS_START
@@ -555,7 +578,7 @@
           const value = rawEmpty && field.defaultValue !== undefined ? field.defaultValue : rawValue;
           const empty = value === undefined || value === null || (typeof value === "string" && !value.trim());
           if (field.required && empty) errors[index][field.key] = field.required;
-          else if (!empty && !matchesFieldType(value, field.type)) errors[index][field.key] = `${field.key} 类型必须为 ${field.type}`;
+          else if ((!empty || (field.strict && rawValue !== undefined)) && !matchesFieldType(value, field.type)) errors[index][field.key] = `${field.key} 类型必须为 ${field.type}`;
           else if (field.unique && items.some((entry, candidate) => candidate !== index && entry?.[field.key] === value)) errors[index][field.key] = field.unique;
           else if (field.validate && !errors[index][field.key]) {
             const message = field.validate(value, { item, index, items });
@@ -924,8 +947,9 @@
       });
       booleanFields.forEach(({ key }) => {
         const field = $(`#f-${key}`);
-        if (field) field.checked = Boolean(item[key]);
+        if (field) field.checked = key === "checkScripts" ? (item.checkScripts ?? true) : Boolean(item[key]);
       });
+      renderRules(item);
       arrayFields.forEach(({ key }) => { $(`#f-${key}`).value = (item[key] || []).join("\n"); });
       $("#tag-input").value = "";
       renderClassificationFields();
@@ -1000,6 +1024,11 @@
     function updateFromForm(event) {
       const item = current();
       if (event?.target.id === "tag-input") return;
+      if (event?.target.id === "rule-command") return clearRuleResult();
+      if (event?.target.matches("[data-blocked], #f-checkScripts, [data-array]")) {
+        updateRules(item, event.target);
+        return;
+      }
       if (event?.target.matches("[data-secret]")) {
         const spec = secretSpec(event.target.dataset.secret);
         const state = secretState(item, spec.kind);
@@ -1038,11 +1067,7 @@
       });
       booleanFields.forEach(({ key }) => {
         const field = $(`#f-${key}`);
-        if (field) item[key] = field.checked;
-      });
-      arrayFields.forEach(({ key }) => {
-        const values = $(`#f-${key}`).value.split("\n").map(value => value.trim()).filter(Boolean);
-        if (values.length) item[key] = values; else delete item[key];
+        if (field && key !== "checkScripts") item[key] = field.checked;
       });
       if (item.name && referenceName && item.name !== referenceName) {
         connections.forEach(entry => { if (entry.jumpHost === referenceName) entry.jumpHost = item.name; });
@@ -1076,7 +1101,7 @@
       const result = {};
       FIELD_SCHEMA.forEach(({ key }) => {
         const value = key === "group" ? item.group?.trim() : key === "tags" ? connectionTags(item) : item[key];
-        if (value !== undefined && value !== "" && !(Array.isArray(value) && value.length === 0)) result[key] = value;
+        if (value !== undefined && value !== "" && (key === "blockedCommands" || !Array.isArray(value) || value.length)) result[key] = value;
       });
       return result;
     }
@@ -1164,22 +1189,134 @@
       if (jsonSource.classList.contains("active")) jsonSource.value = jsonText();
     }
 
-    function addDefaultBlacklist() {
-      const field = $("#f-commandBlacklist");
-      const currentValues = field.value.split("\n").map(value => value.trim()).filter(Boolean);
-      const merged = [...new Set([...currentValues, ...defaultCommandBlacklist])];
-      if (merged.length === currentValues.length) return toast("黑名单默认值已存在");
-      field.value = merged.join("\n");
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-      toast(`已添加 ${merged.length - currentValues.length} 条黑名单默认值`);
+    // EDITOR_RULES_START
+    let ruleTestVersion = 0;
+
+    function newRules() {
+      return {
+        blockedCommands: ruleDefaults ? [...ruleDefaults.blockedCommands] : commandOptions.slice(0, 3),
+        checkScripts: ruleDefaults?.checkScripts ?? true
+      };
     }
+
+    // 仅按原文匹配旧默认值，近似正则、顺序和重复的自定义项均保留。
+    function migrationPlan(item) {
+      if (!ruleDefaults) return null;
+      const blocked = new Set(item.blockedCommands);
+      const removed = [], kept = [];
+      for (const pattern of item.commandBlacklist || []) {
+        const index = ruleDefaults.commandBlacklist.indexOf(pattern);
+        if (index < 0) kept.push(pattern);
+        else {
+          removed.push(pattern);
+          blocked.add(ruleDefaults.blockedCommands[index]);
+        }
+      }
+      if (!removed.length) return null;
+      return { removed, kept, blockedCommands: [...blocked], checkScripts: item.checkScripts ?? ruleDefaults.checkScripts };
+    }
+
+    function renderMigration(item) {
+      const plan = migrationPlan(item);
+      $("#migration").hidden = !plan;
+      $("#migration details").open = false;
+      if (!plan) return;
+      $("#migration-diff").textContent = [
+        `移除旧正则：${JSON.stringify(plan.removed)}`,
+        `保留黑名单：${JSON.stringify(plan.kept)}，白名单不变`,
+        `拦截命令：${JSON.stringify(item.blockedCommands || [])} → ${JSON.stringify(plan.blockedCommands)}`,
+        `检查远端脚本：${item.checkScripts === undefined ? "未设置" : item.checkScripts ? "开启" : "关闭"} → ${plan.checkScripts ? "开启" : "关闭"}`
+      ].join("\n");
+    }
+
+    function clearRuleResult() {
+      ruleTestVersion++;
+      $("#rule-result").textContent = "";
+      $("#test-rules").disabled = false;
+    }
+
+    function renderRules(item) {
+      clearRuleResult();
+      $("#rule-command").value = "";
+      $("#f-blockedCommands").replaceChildren(...commandOptions.map(command => {
+        const label = document.createElement("label");
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.setAttribute("data-blocked", command);
+        input.checked = item.blockedCommands?.includes(command) || false;
+        label.append(input, command);
+        return label;
+      }));
+      renderMigration(item);
+    }
+
+    function updateRules(item, field) {
+      if (field.dataset.blocked) {
+        const blocked = new Set(item.blockedCommands);
+        if (field.checked) blocked.add(field.dataset.blocked);
+        else blocked.delete(field.dataset.blocked);
+        item.blockedCommands = [...blocked];
+      } else if (field.id === "f-checkScripts") {
+        item.checkScripts = field.checked;
+      } else {
+        const values = field.value.split("\n").filter(value => value.trim());
+        if (values.length) item[field.dataset.array] = values;
+        else delete item[field.dataset.array];
+      }
+      clearRuleResult();
+      renderMigration(item);
+      markDirty();
+      renderJson();
+      validate();
+    }
+
+    function migrateRules() {
+      const item = current();
+      const plan = migrationPlan(item);
+      if (!plan) return;
+      item.blockedCommands = plan.blockedCommands;
+      item.checkScripts = plan.checkScripts;
+      if (plan.kept.length) item.commandBlacklist = plan.kept;
+      else delete item.commandBlacklist;
+      markDirty();
+      renderForm();
+      renderJson();
+    }
+
+    async function testRules() {
+      const command = $("#rule-command").value;
+      if (!command.trim()) return toast("请输入测试命令");
+      const { blockedCommands = [], checkScripts = true, commandWhitelist = [], commandBlacklist = [] } = current();
+      const version = ++ruleTestVersion;
+      const output = $("#rule-result");
+      $("#test-rules").disabled = true;
+      output.classList.remove("failure");
+      output.textContent = "本地检查中…";
+      try {
+        const result = await apiRequest("/api/rules/test", {
+          method: "POST", body: JSON.stringify({ command, blockedCommands, checkScripts, commandWhitelist, commandBlacklist })
+        });
+        if (version !== ruleTestVersion) return;
+        if (!result.ok) throw new Error(result.error);
+        output.textContent = result.pendingScripts.length
+          ? `尚需远端检查以下脚本（本次未读取）：\n${result.pendingScripts.join("\n")}`
+          : "本地规则通过（未执行命令）";
+      } catch (error) {
+        if (version !== ruleTestVersion) return;
+        output.classList.add("failure");
+        output.textContent = `检查未通过：${error.message}`;
+      } finally {
+        if (version === ruleTestVersion) $("#test-rules").disabled = false;
+      }
+    }
+    // EDITOR_RULES_END
 
     function addConnection() {
       if (!commitPendingJsonSource()) return;
       let number = connections.length + 1;
       let name = `新连接 ${number}`;
       while (connections.some(item => item.name === name)) name = `新连接 ${++number}`;
-      connections.push({ name, host: "", port: 22, username: "root" });
+      connections.push({ name, host: "", port: 22, username: "root", ...newRules() });
       selected = connections.length - 1;
       $("#search").value = "";
       markDirty();
@@ -1391,16 +1528,18 @@
         const nextConnections = stripRetiredFields(payload.connections);
         const connectionValidation = validateConnections(nextConnections);
         if (!connectionValidation.ok) throw new Error(`编辑器连接配置格式错误：${connectionValidation.message}`);
-        const nextBlacklist = payload.defaults?.commandBlacklist;
-        if (!Array.isArray(nextBlacklist) || !nextBlacklist.every(value => typeof value === "string")) {
-          throw new Error("编辑器默认黑名单格式错误");
+        const defaults = payload.defaults;
+        if (!Array.isArray(defaults?.commandBlacklist) || !defaults.commandBlacklist.every(value => typeof value === "string") ||
+            !Array.isArray(defaults.blockedCommands) || defaults.blockedCommands.length !== defaults.commandBlacklist.length ||
+            !defaults.blockedCommands.every(value => commandOptions.includes(value)) || typeof defaults.checkScripts !== "boolean") {
+          throw new Error("编辑器默认命令规则格式错误");
         }
         if (typeof payload.hash !== "string" || !payload.hash) throw new Error("编辑器配置版本格式错误");
         if (typeof payload.path !== "string" || !payload.path) throw new Error("编辑器配置路径格式错误");
         if (typeof payload.secretRefPrefix !== "string" || !payload.secretRefPrefix) throw new Error("编辑器凭据引用前缀格式错误");
         const snapshot = {
           connections: nextConnections,
-          commandBlacklist: nextBlacklist,
+          defaults,
           hash: payload.hash,
           secretRefPrefix: payload.secretRefPrefix,
           path: payload.path
@@ -1412,7 +1551,7 @@
         }
 
         connections = snapshot.connections;
-        defaultCommandBlacklist = snapshot.commandBlacklist;
+        ruleDefaults = snapshot.defaults;
         configHash = snapshot.hash;
         secretRefPrefix = snapshot.secretRefPrefix;
         selected = 0;
@@ -1421,7 +1560,6 @@
         setTestStatus();
         editVersion = 0;
         $("#config-path").textContent = snapshot.path;
-        $("#add-default-blacklist").disabled = false;
         jsonSource.value = jsonText();
         renderAll();
         return true;
@@ -1636,7 +1774,8 @@
     $("#discard").addEventListener("click", discardChanges);
     $("#reload").addEventListener("click", reloadConfiguration);
     $("#close-editor").addEventListener("click", closeEditor);
-    $("#add-default-blacklist").addEventListener("click", addDefaultBlacklist);
+    $("#migrate-rules").addEventListener("click", migrateRules);
+    $("#test-rules").addEventListener("click", testRules);
 
     $("#json-toggle").addEventListener("click", () => setJsonPanelOpen(!jsonPanelOpen));
     $("#close-json").addEventListener("click", () => setJsonPanelOpen(false));

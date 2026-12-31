@@ -118,6 +118,31 @@
     ]
   },
   {
+    "name": "高危命令与正则可以共存",
+    "valid": true,
+    "connections": [{
+      "name": "rules", "host": "localhost", "username": "test", "privateKey": "fixture",
+      "blockedCommands": ["rm", "shutdown", "reboot", "poweroff", "halt", "mkfs", "dd", "shred", "truncate", "unlink", "find -delete"],
+      "checkScripts": false, "commandWhitelist": ["^ls"], "commandBlacklist": ["^custom$"]
+    }]
+  },
+  {
+    "name": "不能把整个 find 命令当作 find -delete",
+    "valid": false,
+    "connections": [{
+      "name": "rules", "host": "localhost", "username": "test", "privateKey": "fixture",
+      "blockedCommands": ["find"]
+    }]
+  },
+  {
+    "name": "脚本检查开关必须是布尔值",
+    "valid": false,
+    "connections": [{
+      "name": "rules", "host": "localhost", "username": "test", "privateKey": "fixture",
+      "checkScripts": "false"
+    }]
+  },
+  {
     "name": "密码引用与私钥不能并存",
     "valid": false,
     "connections": [

@@ -121,10 +121,17 @@ agentsshcli edit-config
     "port": 22,
     "username": "deploy",
     "privateKey": "/path/to/id_rsa",
-    "commandBlacklist": ["(^|[;&|()\\s])rm(\\s|$)"]
+    "blockedCommands": ["rm", "shutdown", "reboot"],
+    "checkScripts": true
   }
 ]
 ```
+
+在编辑器里勾选高危命令并保存。新连接默认勾选 `rm`、`shutdown`、`reboot`，还可选 `poweroff`、`halt`、`mkfs`、`dd`、`shred`、`truncate`、`unlink`、`find -delete`。旧连接不会自动改写。迁移按钮会预览将替换的旧默认正则，保留其余自定义规则。旧正则仍匹配整条输入，可能继续拦截 `grep rm`。白名单不能覆盖拒绝规则。请先升级所有使用同一配置的 CLI，旧版本不识别新字段。
+
+启用内置规则后，按 Bash 语法检查命令位置，包括管道、命令替换、常见包装程序和静态内联 Shell。动态命令名和解析失败会被拒绝。编辑器测试只检查输入文本，不连接服务器。默认开启的 `checkScripts` 还会在实际执行时通过 SFTP 只读检查可识别的 Shell 脚本及其引用，执行前复核内容。建议使用明确的绝对路径。相对路径按远端工作目录解析。单文件最多 256 KiB、累计 1 MiB、32 次引用、8 层。不可读、文件变更或超限时拒绝。关闭此项仍检查命令本身和内联 Shell。上传下载规则不变。
+
+静态检查无法保证远端 PATH、别名、动态生成的代码、非 Shell 解释器和二进制内部行为，也无法完全消除复核后的文件替换风险。仅勾选 `rm` 不会禁止 `git rm`、`docker rm` 等其他程序的操作。请用远端账号权限保护重要文件。
 
 **常用命令速查：**
 
