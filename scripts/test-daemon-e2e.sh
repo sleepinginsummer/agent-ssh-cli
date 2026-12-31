@@ -16,7 +16,7 @@
 # 用法：
 #   scripts/test-daemon-e2e.sh --connection <name> [--config <path>]
 #                              [--big-mb 32] [--download-mb 8] [--with-idle]
-#   E2E_CONNECTION=<name> npm run test:e2e
+#   E2E_CONNECTION=<name> npm run test:e2e:transfer
 #
 # 环境变量：
 #   E2E_CONNECTION   目标连接名（必填，也可用 --connection）

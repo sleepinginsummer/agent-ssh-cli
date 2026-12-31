@@ -144,6 +144,14 @@ agentsshcli stop-daemon                       # Stop background SSH connection c
 - Host keys are checked against `~/.ssh/known_hosts` before auth; confirm unknown fingerprints in the UI or via `agentsshcli trust-host --fingerprint 'SHA256:...' '<name>'`.
 - Passwords are encrypted into `secrets.json` rather than kept in plaintext.
 
+## End-to-end tests
+
+Run `npm run test:e2e` from the source checkout. The same tests run under `npm test`. They use a local SSH fixture, in-memory SFTP and an isolated daemon. No remote host is required.
+
+For a read-only check, run `npm run test:e2e:live -- "<connection>"`. It runs fixed `printf` commands in direct, cached and concurrent modes.
+
+Use `npm run test:e2e:transfer -- --connection "<connection>"` only on a disposable host. This suite creates and removes remote files and stops the selected daemon. The legacy `test:e2e -- --connection` invocation runs the same write-enabled suite.
+
 ## Uninstall and Cleanup
 
 Update to the latest version:

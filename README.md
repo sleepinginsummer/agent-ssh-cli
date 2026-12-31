@@ -150,6 +150,14 @@ agentsshcli stop-daemon                       # 停止后台 SSH 连接缓存
 - 首次连陌生服务器会核对 `~/.ssh/known_hosts`，不自动信任；可在编辑页点「信任并重试」，或确认指纹后执行 `agentsshcli trust-host --fingerprint 'SHA256:...' '<连接名>'`。
 - 密码不会以明文留在配置文件里，保存或首次连接时自动加密迁移到 `secrets.json`。
 
+## 开发时运行 E2E
+
+在源码仓库根目录运行 `npm run test:e2e`，或执行包含它的 `npm test`。Cargo 会用当前源码构建 CLI。本地测试使用临时配置、独立 daemon、回环 SSH 和内存 SFTP，不读取日常连接配置。覆盖直连与缓存、命令及脚本拦截、并发输出、超时不重发、连续停机与重启、断点续传和下载内容核对。
+
+需要实机只读验证时，运行 `npm run test:e2e:live -- "<连接名>"`。测试构建 release，只在选定目标执行固定的 `printf`，核对直连、缓存及四路并发输出。测试使用连接配置的临时副本和已有的主机信任记录。
+
+**仅限允许写入和清理的测试机**。完整传输脚本 `npm run test:e2e:transfer -- --connection "<连接名>"` 会创建并清理远端临时文件，停止对应配置的 daemon。追加 `--with-idle` 可测 195 秒空闲退出。旧的 `test:e2e -- --connection` 仍走这个写入流程。只设置 `E2E_CONNECTION` 时请用 `test:e2e:transfer`。
+
 ## 卸载和清理
 
 更新到最新版：
