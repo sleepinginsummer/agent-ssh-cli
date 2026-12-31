@@ -1,5 +1,6 @@
 // 只检查策略识别的静态路径。任何检查错误都不能标记为可重试的 not_executed。
 use crate::config::Connection;
+use crate::policy::ScriptPath;
 use crate::ssh::RusshClient;
 use crate::transfer::open_sftp_session;
 use crate::{AppError, AppResult};
@@ -10,6 +11,7 @@ use std::future::Future;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
+const HEADER_BYTES: u64 = 64;
 const MAX_DEPTH: usize = 8;
 const MAX_FILES: usize = 32;
 const MAX_FILE_BYTES: usize = 256 * 1024;
@@ -28,7 +30,7 @@ pub(crate) struct Prepared<'a> {
     connection: &'a Connection,
     command: &'a str,
     directory: Option<&'a str>,
-    roots: Vec<String>,
+    roots: Vec<ScriptPath>,
     remaining: Duration,
 }
 
@@ -78,12 +80,19 @@ impl ScriptCheck {
             for level in self.files.chunk_by(|a, b| a.depth == b.depth) {
                 for batch in level.chunks(WIDTH) {
                     batch_read(batch.iter().map(|expected| async {
-                        let meta = describe(&self.sftp, &expected.path, expected.size)
-                            .await
-                            .map_err(|e| at(&expected.chain, e))?;
-                        let (current, _) = read_script(&self.sftp, &expected.path, meta)
-                            .await
-                            .map_err(|e| at(&expected.chain, e))?;
+                        let verify = async {
+                            let meta = describe(&self.sftp, &expected.path).await?;
+                            if meta.size != expected.identity.size {
+                                return Err(AppError::new("检查后脚本已变更"));
+                            }
+                            let opened =
+                                open_script(&self.sftp, &expected.path, meta, expected.elf).await?;
+                            if opened.elf() != expected.elf {
+                                return Err(AppError::new("检查后脚本已变更"));
+                            }
+                            opened.read().await
+                        };
+                        let (current, _) = verify.await.map_err(|e| at(&expected.chain, e))?;
                         if current != expected.identity {
                             return Err(at(&expected.chain, "检查后脚本已变更"));
                         }
@@ -109,8 +118,8 @@ async fn bounded<T>(timeout: Duration, work: impl Future<Output = AppResult<T>>)
     }
 }
 
-fn preview(connection: &Connection, command: &str) -> AppResult<Vec<String>> {
-    crate::policy::preview(
+fn preview(connection: &Connection, command: &str) -> AppResult<Vec<ScriptPath>> {
+    crate::policy::preview_files(
         &connection.blocked_commands,
         connection.check_scripts,
         command,
@@ -145,11 +154,13 @@ struct Snapshot {
     path: String,
     chain: String,
     size: usize,
+    elf: bool,
     identity: Identity,
 }
 
 #[derive(PartialEq)]
 struct Identity {
+    size: u64,
     canonical: String,
     mtime: Option<u32>,
     digest: [u8; 32],
@@ -161,7 +172,7 @@ struct Metadata {
     mtime: Option<u32>,
 }
 
-async fn describe(sftp: &SftpSession, path: &str, limit: usize) -> AppResult<Metadata> {
+async fn describe(sftp: &SftpSession, path: &str) -> AppResult<Metadata> {
     // 服务端错误可能包含未过滤的输入。只返回本地生成的错误和受限路径链。
     let unreadable = |_| AppError::new("无法通过 SFTP 读取脚本");
     let canonical = sftp.canonicalize(path).await.map_err(unreadable)?;
@@ -171,7 +182,6 @@ async fn describe(sftp: &SftpSession, path: &str, limit: usize) -> AppResult<Met
     }
     let size = meta
         .size
-        .filter(|&n| n <= limit as u64)
         .ok_or_else(|| AppError::new("脚本大小未知或超过读取上限"))?;
     Ok(Metadata {
         canonical,
@@ -180,34 +190,63 @@ async fn describe(sftp: &SftpSession, path: &str, limit: usize) -> AppResult<Met
     })
 }
 
-async fn read_script(
+struct Opened {
+    file: russh_sftp::client::fs::File,
+    meta: Metadata,
+    bytes: Vec<u8>,
+}
+
+async fn open_script(
     sftp: &SftpSession,
     path: &str,
     meta: Metadata,
-) -> AppResult<(Identity, Vec<u8>)> {
+    executable: bool,
+) -> AppResult<Opened> {
     let unreadable = |_| AppError::new("无法通过 SFTP 读取脚本");
     let size = meta.size;
     // open 使用只读标志。再次检查打开的句柄，不能只信任打开前的路径属性。
-    let file = sftp.open(path).await.map_err(unreadable)?;
+    let mut file = sftp.open(path).await.map_err(unreadable)?;
     let opened = file.metadata().await.map_err(unreadable)?;
     if !opened.file_type().is_file() || opened.size != Some(size) || opened.mtime != meta.mtime {
         return Err(AppError::new("打开时脚本已变更"));
     }
-    // 多读一个字节检测增长，避免远端虚报大小或读取期间追加内容。
-    let mut bytes = Vec::with_capacity(size as usize + 1);
-    file.take(size + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| AppError::new("读取脚本失败"))?;
-    if bytes.len() as u64 != size {
-        return Err(AppError::new("读取时脚本大小已变更"));
+    // 大文件也只按固定长度分配探测缓冲区，正文沿用同一个只读句柄。
+    let mut bytes = Vec::new();
+    if executable {
+        bytes.resize(size.min(HEADER_BYTES) as usize, 0);
+        file.read_exact(&mut bytes)
+            .await
+            .map_err(|_| AppError::new("读取文件头失败"))?;
     }
-    let identity = Identity {
-        canonical: meta.canonical,
-        mtime: meta.mtime,
-        digest: Sha256::digest(&bytes).into(),
-    };
-    Ok((identity, bytes))
+    Ok(Opened { file, meta, bytes })
+}
+
+impl Opened {
+    fn elf(&self) -> bool {
+        self.bytes.starts_with(b"\x7fELF")
+    }
+
+    async fn read(mut self) -> AppResult<(Identity, Vec<u8>)> {
+        let size = self.meta.size;
+        if !self.elf() {
+            // 多读一个字节检测增长，避免远端虚报大小或读取期间追加内容。
+            self.file
+                .take(size - self.bytes.len() as u64 + 1)
+                .read_to_end(&mut self.bytes)
+                .await
+                .map_err(|_| AppError::new("读取脚本失败"))?;
+            if self.bytes.len() as u64 != size {
+                return Err(AppError::new("读取时脚本大小已变更"));
+            }
+        }
+        let identity = Identity {
+            size,
+            canonical: self.meta.canonical,
+            mtime: self.meta.mtime,
+            digest: Sha256::digest(&self.bytes).into(),
+        };
+        Ok((identity, self.bytes))
+    }
 }
 
 // 同一任务内轮询，出错或外层超时会一起释放未完成的读取，不留下后台扫描任务。
@@ -230,14 +269,64 @@ async fn batch_read<T, F: Future<Output = AppResult<T>>>(
     Ok([a, b, c, d].into_iter().flatten().collect())
 }
 
+// 仅明确识别的非 Shell 解释器可以跳过解析。复杂 env 参数不能猜测实际命令。
+fn shell_text(text: &str) -> AppResult<bool> {
+    let Some(line) = text.strip_prefix("#!") else {
+        return Ok(true);
+    };
+    let mut words = line
+        .split('\n')
+        .next()
+        .unwrap_or_default()
+        .split_ascii_whitespace();
+    fn base(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or_default()
+    }
+    let mut name = base(words.next().unwrap_or_default());
+    if name == "env" {
+        let mut command = words.next();
+        if matches!(command, Some("-S" | "--split-string")) {
+            command = words.next();
+        }
+        // env 的赋值和选项也可能以 /python 等路径结尾，不能当作解释器。
+        let command = command.unwrap_or_default();
+        if command.starts_with('-') || command.contains('=') {
+            return Err(AppError::new("无法识别 env 的解释器参数"));
+        }
+        name = base(command);
+    }
+    match name {
+        "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "ksh93" | "mksh" | "fish" | "csh"
+        | "tcsh" => Ok(true),
+        "python" | "node" | "nodejs" | "perl" | "ruby" | "php" | "lua" | "awk" | "gawk"
+        | "tclsh" | "deno" | "bun" => Ok(false),
+        _ if name.strip_prefix("python").is_some_and(|v| {
+            v.split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        }) =>
+        {
+            Ok(false)
+        }
+        _ => Err(AppError::new("无法识别可执行文件的解释器")),
+    }
+}
+
+struct Cached {
+    index: usize,
+    text: String,
+    children: Option<Vec<ScriptPath>>,
+}
+
 struct Reference {
+    executable: bool,
     path: String,
     chain: String,
     ancestors: Vec<usize>,
 }
 
 impl Reference {
-    fn new(directory: Option<&str>, path: &str, parent: Option<(&Self, usize)>) -> Self {
+    fn new(directory: Option<&str>, script: &ScriptPath, parent: Option<(&Self, usize)>) -> Self {
+        let path = script.path.as_str();
         // 子脚本继承工作目录。不同拼写即使指向同一文件，也要分别读取并复核。
         let path = match directory {
             Some(dir) if !path.starts_with('/') => format!("{dir}/{path}"),
@@ -253,6 +342,7 @@ impl Reference {
             None => (label, Vec::new()),
         };
         Self {
+            executable: script.executable,
             path,
             chain,
             ancestors,
@@ -264,7 +354,7 @@ async fn scan(
     sftp: &SftpSession,
     connection: &Connection,
     directory: Option<&str>,
-    roots: Vec<String>,
+    roots: Vec<ScriptPath>,
 ) -> AppResult<Vec<Snapshot>> {
     if roots.len() > MAX_FILES {
         return Err(at(
@@ -279,15 +369,15 @@ async fn scan(
     let mut count = level.len();
     let mut remaining = MAX_TOTAL_BYTES;
     let mut files: Vec<Snapshot> = Vec::new();
-    let mut cache = std::collections::HashMap::<String, (usize, Vec<String>)>::new();
+    let mut cache = std::collections::HashMap::<String, Cached>::new();
     while !level.is_empty() {
         // 索引按原始访问路径共享，预算和祖先链始终按逻辑引用独立计算。
         let mut pending = Vec::new();
         let mut uses = std::collections::HashMap::new();
         for item in &level {
-            if let Some(&(index, _)) = cache.get(&item.path) {
+            if let Some(cached) = cache.get(&item.path) {
                 remaining = remaining
-                    .checked_sub(files[index].size)
+                    .checked_sub(files[cached.index].size)
                     .ok_or_else(|| at(&item.chain, "脚本大小未知或超过读取上限"))?;
             } else {
                 let count = uses.entry(&item.path).or_insert(0usize);
@@ -299,42 +389,97 @@ async fn scan(
         }
         for batch in pending.chunks(WIDTH) {
             let metadata = batch_read(batch.iter().map(|&item| async move {
-                describe(sftp, &item.path, MAX_FILE_BYTES)
+                describe(sftp, &item.path)
                     .await
                     .map_err(|e| at(&item.chain, e))
             }))
             .await?;
-            // 整批先预扣所有重复引用的大小，不能让并发读取各自占用同一份余额。
-            for (item, meta) in batch.iter().zip(&metadata) {
+            // 显式脚本在打开前预扣全额。可执行路径先扣头部，识别后再整批预扣正文。
+            let mut reserve = |item: &Reference, size: u64, reserved: u64| {
+                let error = || at(&item.chain, "脚本大小未知或超过读取上限");
+                if size > MAX_FILE_BYTES as u64 {
+                    return Err(error());
+                }
                 remaining = remaining
-                    .checked_sub(uses[&item.path] * meta.size as usize)
-                    .ok_or_else(|| at(&item.chain, "脚本大小未知或超过读取上限"))?;
+                    .checked_sub(uses[&item.path] * (size - reserved) as usize)
+                    .ok_or_else(error)?;
+                Ok(())
+            };
+            for (item, meta) in batch.iter().zip(&metadata) {
+                reserve(
+                    item,
+                    if item.executable {
+                        meta.size.min(HEADER_BYTES)
+                    } else {
+                        meta.size
+                    },
+                    0,
+                )?;
             }
-            let contents = batch_read(batch.iter().zip(metadata).map(|(&item, meta)| async move {
-                read_script(sftp, &item.path, meta)
+            let opened = batch_read(batch.iter().zip(metadata).map(|(&item, meta)| async move {
+                open_script(sftp, &item.path, meta, item.executable)
                     .await
                     .map_err(|e| at(&item.chain, e))
+            }))
+            .await?;
+            for (item, file) in batch.iter().zip(&opened) {
+                if item.executable && !file.elf() {
+                    reserve(item, file.meta.size, file.bytes.len() as u64)?;
+                }
+            }
+            let contents = batch_read(batch.iter().zip(opened).map(|(&item, file)| async move {
+                file.read().await.map_err(|e| at(&item.chain, e))
             }))
             .await?;
             for (item, (identity, bytes)) in batch.iter().zip(contents) {
-                let text = std::str::from_utf8(&bytes)
-                    .ok()
-                    .filter(|s| !s.contains('\0'))
-                    .ok_or_else(|| at(&item.chain, "脚本必须是无 NUL 的 UTF-8 文本"))?;
-                let children = preview(connection, text).map_err(|e| at(&item.chain, e))?;
-                cache.insert(item.path.clone(), (files.len(), children));
+                let size = bytes.len();
+                let elf = bytes.starts_with(b"\x7fELF");
+                let text = if elf {
+                    String::new()
+                } else {
+                    String::from_utf8(bytes)
+                        .ok()
+                        .filter(|s| {
+                            !s.bytes().any(|b| {
+                                b.is_ascii_control() && !matches!(b, b'\t' | b'\r' | b'\n')
+                            })
+                        })
+                        .ok_or_else(|| {
+                            at(&item.chain, "脚本必须是无 NUL 和异常控制字符的 UTF-8 文本")
+                        })?
+                };
+                cache.insert(
+                    item.path.clone(),
+                    Cached {
+                        index: files.len(),
+                        text,
+                        children: None,
+                    },
+                );
                 files.push(Snapshot {
                     depth: item.ancestors.len(),
                     path: item.path.clone(),
                     chain: item.chain.clone(),
-                    size: bytes.len(),
+                    size,
+                    elf,
                     identity,
                 });
             }
         }
         let mut next = Vec::new();
         for item in &level {
-            let &(index, ref children) = &cache[&item.path];
+            let cached = cache.get_mut(&item.path).unwrap();
+            let index = cached.index;
+            // 共享读取结果，但按每次引用的调用方式决定是否解析，避免伪装 shebang 绕过 source。
+            if files[index].elf {
+                if !item.executable {
+                    return Err(at(&item.chain, "不能将 ELF 作为 Shell 脚本读取"));
+                }
+                continue;
+            }
+            if item.executable && !shell_text(&cached.text).map_err(|e| at(&item.chain, e))? {
+                continue;
+            }
             if item
                 .ancestors
                 .iter()
@@ -342,7 +487,11 @@ async fn scan(
             {
                 return Err(at(&item.chain, "脚本存在循环引用"));
             }
-            for child in children {
+            if cached.children.is_none() {
+                cached.children =
+                    Some(preview(connection, &cached.text).map_err(|e| at(&item.chain, e))?);
+            }
+            for child in cached.children.as_deref().unwrap() {
                 let reference = Reference::new(directory, child, Some((item, index)));
                 if reference.ancestors.len() >= MAX_DEPTH {
                     return Err(at(&reference.chain, "脚本嵌套深度超限"));
@@ -371,6 +520,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct Activity {
         opens: HashMap<String, usize>,
+        bytes_read: HashMap<String, usize>,
         active: usize,
         peak: usize,
         retarget: bool,
@@ -441,6 +591,12 @@ pub(crate) mod tests {
             activity.peak = activity.peak.max(activity.active);
             let opens = activity.opens.entry(path.clone()).or_default();
             *opens += 1;
+            if path == "/denied" {
+                return Err(StatusCode::PermissionDenied);
+            }
+            if path == "/elf-changed" && *opens == 2 {
+                self.0.get_mut(&path).unwrap()[4] ^= 1;
+            }
             if path == "changed" && *opens == 2 {
                 self.0.insert(path.clone(), b"exit".to_vec());
             }
@@ -467,11 +623,20 @@ pub(crate) mod tests {
                 return Err(StatusCode::Eof);
             }
             let data = bytes[start..bytes.len().min(start + len as usize)].to_vec();
+            *self.1.lock().unwrap().bytes_read.entry(handle).or_default() += data.len();
             Ok(Data { id, data })
         }
     }
 
+    fn explicit(path: String) -> ScriptPath {
+        ScriptPath {
+            path,
+            executable: false,
+        }
+    }
+
     async fn scan(scripts: Scripts, roots: Vec<String>) -> AppResult<ScriptCheck> {
+        let roots = roots.into_iter().map(explicit).collect();
         let (_dir, path) = crate::test_support::write_config(
             r#"[{"name":"test","host":"127.0.0.1","username":"test","password":"test","blockedCommands":["rm"],"checkScripts":true}]"#,
         );
@@ -481,6 +646,128 @@ pub(crate) mod tests {
         let sftp = SftpSession::new(client).await.unwrap();
         let files = bounded(CHECK_TIMEOUT, super::scan(&sftp, &configs[0], None, roots)).await?;
         Ok(ScriptCheck { sftp, files })
+    }
+
+    #[tokio::test]
+    async fn executable_paths_classify_contents_and_fail_closed() {
+        for (path, body, reason) in [
+            ("/tool", &b"rm x"[..], "rm"),
+            ("./tool", b"#!/bin/bash -e\nrm x", "rm"),
+            ("bin/tool", b"#!/usr/bin/env -S sh -e\nrm x", "rm"),
+            ("/tool", b"#!/usr/bin/env python3\nrm x", ""),
+            ("/tool", b"#!/usr/bin/perl\nrm x", ""),
+            ("/tool", b"#!/bin/unknown\ntrue", "无法识别"),
+            (
+                "/tool",
+                b"#!/usr/bin/env -S X=/bin/python sh\nrm x",
+                "无法识别",
+            ),
+            ("/tool", b"\xff\x01", "UTF-8"),
+            ("/tool", b"true\0", "UTF-8"),
+            ("/tool", b"\x01\x02", "UTF-8"),
+            ("/denied", b"true", "无法通过 SFTP"),
+        ] {
+            let mut scripts = Scripts::default();
+            scripts.0.insert("root".into(), path.as_bytes().to_vec());
+            scripts.0.insert(path.into(), body.to_vec());
+            let result = scan(scripts, vec!["root".into()]).await;
+            if reason.is_empty() {
+                result.unwrap().recheck().await.unwrap();
+            } else {
+                let error = result.err().unwrap();
+                assert!(
+                    error.message.contains(path) && error.message.contains(reason),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn executable_text_scans_past_header_and_charges_repeated_bodies() {
+        let mut scripts = Scripts::default();
+        scripts.0.insert("root".into(), b"./x".to_vec());
+        scripts.0.insert(
+            "./x".into(),
+            format!("#{}\nrm x", "a".repeat(4096)).into_bytes(),
+        );
+        let error = scan(scripts, vec!["root".into()]).await.err().unwrap();
+        assert!(error.message.contains("rm"), "{error}");
+
+        let mut scripts = Scripts::default();
+        scripts.0.insert("root".into(), b"./x\n".repeat(4));
+        scripts.0.insert("./x".into(), vec![b'#'; MAX_FILE_BYTES]);
+        let activity = scripts.1.clone();
+        let error = scan(scripts, vec!["root".into()]).await.err().unwrap();
+        assert!(error.message.contains("上限"), "{error}");
+        assert_eq!(
+            activity.lock().unwrap().bytes_read["./x"],
+            HEADER_BYTES as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_shell_references_cannot_reuse_a_shebang_exemption() {
+        for command in [
+            "./x; source ./x",
+            "sh ./x; ./x",
+            "./x; bash child",
+            "bash child; ./x",
+        ] {
+            let mut scripts = Scripts::default();
+            scripts.0.insert("root".into(), command.as_bytes().to_vec());
+            scripts.0.insert("child".into(), b". ./x".to_vec());
+            scripts
+                .0
+                .insert("./x".into(), b"#!/usr/bin/python3\nrm x".to_vec());
+            let activity = scripts.1.clone();
+            let error = scan(scripts, vec!["root".into()]).await.err().unwrap();
+            assert!(error.message.contains("rm"), "{command}: {error}");
+            assert_eq!(activity.lock().unwrap().opens["./x"], 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_shell_never_skips_elf() {
+        for command in ["./x; source ./x", "bash ./x; ./x"] {
+            let mut scripts = Scripts::default();
+            scripts.0.insert("root".into(), command.as_bytes().to_vec());
+            scripts.0.insert("./x".into(), b"\x7fELF\0".to_vec());
+            let error = scan(scripts, vec!["root".into()]).await.err().unwrap();
+            assert!(error.message.contains("ELF"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn large_elf_reads_only_the_header_and_rechecks_it() {
+        for path in ["/elf", "/elf-changed", "/text"] {
+            let mut scripts = Scripts::default();
+            scripts
+                .0
+                .insert("root".into(), format!("{path}; {path}").into_bytes());
+            let mut body = vec![b'#'; MAX_TOTAL_BYTES + 1];
+            if path != "/text" {
+                body[..4].copy_from_slice(b"\x7fELF");
+            }
+            scripts.0.insert(path.into(), body);
+            let activity = scripts.1.clone();
+            let result = scan(scripts, vec!["root".into()]).await;
+            if path == "/text" {
+                assert!(result.err().unwrap().message.contains("上限"));
+            } else {
+                let check = result.unwrap();
+                let result = check.recheck().await;
+                if path == "/elf-changed" {
+                    assert!(result.unwrap_err().message.contains("变更"));
+                } else {
+                    result.unwrap();
+                }
+            }
+            let observed = activity.lock().unwrap();
+            let phases = if path == "/text" { 1 } else { 2 };
+            assert_eq!(observed.opens[path], phases);
+            assert!(observed.bytes_read[path] <= phases * 256);
+        }
     }
 
     #[tokio::test]
@@ -611,10 +898,15 @@ pub(crate) mod tests {
             r#"[{"name":"test","host":"127.0.0.1","username":"test","password":"test","blockedCommands":["rm"],"checkScripts":true}]"#,
         );
         let configs = crate::config::load_config(&path).unwrap();
-        let error = super::scan(&check.sftp, &configs[0], None, vec!["next-request".into()])
-            .await
-            .err()
-            .unwrap();
+        let error = super::scan(
+            &check.sftp,
+            &configs[0],
+            None,
+            vec![explicit("next-request".into())],
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(error.message.contains("rm"), "{error}");
         assert_eq!(activity.lock().unwrap().opens["next-request"], 3);
     }
