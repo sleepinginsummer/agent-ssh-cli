@@ -92,12 +92,8 @@ pub(crate) async fn open_sftp_session(
     session: &client::Handle<RusshClient>,
     connection: &Connection,
 ) -> AppResult<SftpSession> {
-    let channel = session.channel_open_session().await.map_err(|error| {
-        AppError::new(format!(
-            "连接 {} 打开 SFTP 会话失败: {}",
-            connection.name, error
-        ))
-    })?;
+    let channel =
+        crate::ssh::open_channel(session, connection, crate::ssh::ChannelKind::Sftp).await?;
     channel
         .request_subsystem(true, "sftp")
         .await

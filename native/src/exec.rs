@@ -210,17 +210,14 @@ async fn execute_remote_command_with_session_async(
     max_output_bytes: u64,
     scripts: Option<&ScriptCheck>,
 ) -> AppResult<ExecOutput> {
-    // 通道建立与 exec 请求失败时命令还没有下发到远端，标记 not_executed；
-    // 其余错误（会话中断、写入 stdin 失败）远端可能已经执行过，不能重试。
-    let channel = session.channel_open_session().await.map_err(|error| {
-        AppError::not_executed(format!("连接 {} 打开会话失败: {}", connection.name, error))
-    })?;
+    let channel =
+        crate::ssh::open_channel(session, connection, crate::ssh::ChannelKind::Exec).await?;
     if pty {
         channel
             .request_pty(true, "xterm", 80, 24, 0, 0, &[])
             .await
             .map_err(|error| {
-                AppError::not_executed(format!(
+                AppError::new(format!(
                     "连接 {} 分配伪终端失败: {}",
                     connection.name, error
                 ))
@@ -231,7 +228,7 @@ async fn execute_remote_command_with_session_async(
         scripts.recheck().await?;
     }
     channel.exec(true, remote_command).await.map_err(|error| {
-        AppError::not_executed(format!("连接 {} 执行命令失败: {}", connection.name, error))
+        AppError::new(format!("连接 {} 执行命令失败: {}", connection.name, error))
     })?;
 
     let ChannelOutput {

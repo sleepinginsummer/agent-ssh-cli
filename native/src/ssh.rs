@@ -10,6 +10,7 @@ use russh::{client, Preferred};
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -177,7 +178,115 @@ async fn connect_socks_proxy(connection: &Connection) -> AppResult<tokio::net::T
     Ok(stream)
 }
 
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+// 每个池会话最多 4 个请求。脚本检查保留 1 个 SFTP，提权探测和实际命令串行使用 exec。
+// 远端 CLOSE 可能晚于请求结束，因此还要独立限制已打开和正在打开的通道总数。
+pub(crate) struct ChannelBudget {
+    slots: tokio::sync::Semaphore,
+    bad: AtomicBool,
+}
+
+tokio::task_local! {
+    // 同一次操作中的脚本检查、提权和传输共用会话额度。直连不经过连接池。
+    static OPERATION: (Arc<ChannelBudget>, std::cell::Cell<bool>);
+}
+
+impl ChannelBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: tokio::sync::Semaphore::new(8),
+            bad: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn is_bad(&self) -> bool {
+        self.bad.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn scope<F: std::future::Future>(
+        self: &Arc<Self>,
+        work: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        OPERATION.scope((self.clone(), std::cell::Cell::new(false)), work)
+    }
+}
+
+// 外层请求或脚本检查的截止时间可能更短。开通道途中被取消也要淘汰会话，
+// 否则迟到的 OPEN_CONFIRMATION 会留下无人接收的通道。
+struct PendingOpen(Option<Arc<ChannelBudget>>);
+impl Drop for PendingOpen {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.0 {
+            budget.bad.store(true, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) enum ChannelKind {
+    Exec,
+    Sftp,
+}
+
+pub(crate) async fn open_channel(
+    session: &client::Handle<RusshClient>,
+    connection: &Connection,
+    kind: ChannelKind,
+) -> AppResult<russh::Channel<client::Msg>> {
+    let label = match kind {
+        ChannelKind::Exec => "会话",
+        ChannelKind::Sftp => " SFTP 会话",
+    };
+    let budget = OPERATION.try_with(|(budget, _)| budget.clone()).ok();
+    let mut pending = PendingOpen(budget);
+    let opening = async {
+        if let Some(budget) = &pending.0 {
+            // 只在对端拒绝或确认关闭时归还名额，不能随本地 future 一起释放。
+            budget
+                .slots
+                .acquire()
+                .await
+                .expect("通道信号量不会关闭")
+                .forget();
+        }
+        session.channel_open_session().await
+    };
+    match tokio::time::timeout(OPEN_TIMEOUT, opening).await {
+        Ok(Ok(channel)) => {
+            pending.0 = None;
+            if matches!(kind, ChannelKind::Exec) {
+                let _ = OPERATION.try_with(|(_, opened)| opened.set(true));
+            }
+            Ok(channel)
+        }
+        Ok(Err(error)) => {
+            let message = format!("连接 {} 打开{}失败: {}", connection.name, label, error);
+            if matches!(error, russh::Error::ChannelOpenFailure(_)) {
+                if let Some(budget) = &pending.0 {
+                    budget.slots.add_permits(1);
+                }
+                // 只允许首次 exec 开通道被明确拒绝时换会话。已发过探测或 su 的请求也不能整体重放。
+                if matches!(kind, ChannelKind::Exec)
+                    && OPERATION
+                        .try_with(|(_, opened)| !opened.get())
+                        .unwrap_or(false)
+                {
+                    return Err(AppError::not_executed(message));
+                }
+                pending.0 = None;
+            }
+            Err(AppError::new(message))
+        }
+        Err(_) => Err(AppError::timeout(format!(
+            "连接 {} 打开{}超时",
+            connection.name, label
+        ))),
+    }
+}
+
 pub(crate) struct RusshClient {
+    pub(crate) budget: Option<Arc<ChannelBudget>>,
+    channels: std::collections::HashSet<russh::ChannelId>,
     host: String,
     port: u16,
     known_hosts_path: PathBuf,
@@ -189,6 +298,8 @@ impl RusshClient {
     // 回归测试使用独立 known_hosts，避免读写用户的 SSH 信任记录。
     pub(crate) fn for_test(port: u16, known_hosts_path: PathBuf) -> Self {
         Self {
+            budget: None,
+            channels: Default::default(),
             host: "127.0.0.1".into(),
             port,
             known_hosts_path,
@@ -198,6 +309,32 @@ impl RusshClient {
 }
 impl client::Handler for RusshClient {
     type Error = russh::Error;
+
+    async fn channel_open_confirmation(
+        &mut self,
+        id: russh::ChannelId,
+        _: u32,
+        _: u32,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if self.budget.is_some() {
+            self.channels.insert(id);
+        }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        id: russh::ChannelId,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(budget) = &self.budget {
+            if self.channels.remove(&id) {
+                budget.slots.add_permits(1);
+            }
+        }
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -235,8 +372,16 @@ pub(crate) async fn connect_russh(
     configs: &[Connection],
     connection: &Connection,
 ) -> AppResult<client::Handle<RusshClient>> {
+    connect_russh_with_budget(configs, connection, None).await
+}
+
+pub(crate) async fn connect_russh_with_budget(
+    configs: &[Connection],
+    connection: &Connection,
+    budget: Option<Arc<ChannelBudget>>,
+) -> AppResult<client::Handle<RusshClient>> {
     let stream = open_connection_stream(configs, connection).await?;
-    connect_russh_over_stream(connection, stream).await
+    connect_russh_over_stream(connection, stream, budget).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,11 +437,13 @@ async fn connect_russh_direct(
             tokio::net::TcpStream::connect((connection.host.as_str(), connection.port)).await?,
         ),
     };
-    connect_russh_over_stream(connection, stream).await
+    connect_russh_over_stream(connection, stream, None).await
 }
 
 pub(crate) fn ssh_client_config() -> client::Config {
     client::Config {
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
         // SSH 连接空闲超时：慢速大文件传输或长任务允许 5 分钟。
         inactivity_timeout: Some(Duration::from_secs(300)),
         preferred: Preferred {
@@ -328,6 +475,7 @@ pub(crate) fn ssh_client_config() -> client::Config {
 async fn connect_russh_over_stream(
     connection: &Connection,
     stream: Box<dyn SshStream>,
+    budget: Option<Arc<ChannelBudget>>,
 ) -> AppResult<client::Handle<RusshClient>> {
     let config = ssh_client_config();
     let known_hosts_path = home_dir()
@@ -339,6 +487,8 @@ async fn connect_russh_over_stream(
         host: connection.host.clone(),
         port: connection.port,
         known_hosts_path: known_hosts_path.clone(),
+        budget,
+        channels: Default::default(),
         key_sender: Some(key_sender),
     };
     let mut session = client::connect_stream(Arc::new(config), stream, handler)
@@ -384,20 +534,23 @@ pub(crate) async fn open_connection_stream(
             transport,
         } => {
             let jump_session = connect_russh_direct(jump, transport).await?;
-            let channel = jump_session
-                .channel_open_direct_tcpip(
+            let channel = tokio::time::timeout(
+                OPEN_TIMEOUT,
+                jump_session.channel_open_direct_tcpip(
                     connection.host.clone(),
                     u32::from(connection.port),
                     "127.0.0.1",
                     0,
-                )
-                .await
-                .map_err(|error| {
-                    AppError::new(format!(
-                        "连接 {} 通过跳板机 {} 打开直连通道失败: {}",
-                        connection.name, jump.name, error
-                    ))
-                })?;
+                ),
+            )
+            .await
+            .map_err(|_| AppError::timeout(format!("通过跳板机 {} 打开直连通道超时", jump.name)))?
+            .map_err(|error| {
+                AppError::new(format!(
+                    "连接 {} 通过跳板机 {} 打开直连通道失败: {}",
+                    connection.name, jump.name, error
+                ))
+            })?;
             Ok(Box::new(channel.into_stream()))
         }
         ConnectionTransport::TargetSocks => Ok(Box::new(connect_socks_proxy(connection).await?)),
@@ -489,6 +642,8 @@ mod tests {
             host: "localhost".into(),
             port: 22,
             known_hosts_path: path.clone(),
+            budget: None,
+            channels: Default::default(),
             key_sender: Some(sender),
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -539,6 +694,8 @@ mod tests {
         .unwrap();
         let mut handler = RusshClient {
             host: "localhost".into(),
+            budget: None,
+            channels: Default::default(),
             port: 13265,
             known_hosts_path,
             key_sender: None,
@@ -606,6 +763,13 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn keepalive_is_bounded() {
+        let config = ssh_client_config();
+        assert_eq!(config.keepalive_interval, Some(Duration::from_secs(30)));
+        assert_eq!(config.keepalive_max, 3);
     }
 
     #[test]
@@ -719,6 +883,8 @@ mod tests {
                 host: connection.host.clone(),
                 port: connection.port,
                 known_hosts_path,
+                budget: None,
+                channels: Default::default(),
                 key_sender: None,
             };
             let mut client = client::connect_stream(Arc::new(client::Config::default()), stream, handler)

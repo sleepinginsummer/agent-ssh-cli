@@ -6,7 +6,7 @@ use crate::exec::{
     command_with_directory, execute_remote_command_with_privilege_async, ProbeCache,
 };
 use crate::runtime::block_with_timeout;
-use crate::ssh::{connect_russh, RusshClient};
+use crate::ssh::{connect_russh_with_budget, ChannelBudget, RusshClient};
 use crate::transfer::{
     download_dir_with_session_async, download_file_with_session_async,
     upload_dir_with_session_async, upload_file_with_session_async,
@@ -884,14 +884,16 @@ fn handle_daemon_execute(
 ) -> AppResult<DaemonResponse> {
     let execute_result = state.run_with_timeout(
         options.timeout_ms,
-        execute_remote_command_with_privilege_async(
-            &entry.session,
-            connection,
-            remote_command,
-            options.pty,
-            options.privilege,
-            &entry.probes,
-        ),
+        entry
+            .budget
+            .scope(execute_remote_command_with_privilege_async(
+                &entry.session,
+                connection,
+                remote_command,
+                options.pty,
+                options.privilege,
+                &entry.probes,
+            )),
     );
     // 只有确定命令还没下发到远端时才重连重发。超时和会话中途断开都可能意味着
     // 命令已经执行并产生了副作用（写文件、改数据），重跑会把非幂等命令执行两遍。
@@ -1014,7 +1016,7 @@ fn handle_daemon_request(
     loop {
         let lease = state.acquire(bound_config_path, request, ttl_ms)?;
         let result = dispatch_daemon_operation(state, &lease.entry, &lease.connection, request);
-        // 脚本拒绝、超时和单个通道异常都不能证明 SSH 连接已失效。
+        // 只有首次 exec 开通道被明确拒绝才允许重建一次。旧会话由最后一个借用者释放。
         match (first_error, result) {
             (Some(first), Err(error)) => {
                 return Err(AppError::new(format!("{}；重试仍失败: {}", first, error)));
@@ -1097,6 +1099,7 @@ fn handle_daemon_upload(
             upload_file_with_session_async(session_ref, connection, &local_path, remote).await
         }
     });
+    let upload_future = entry.budget.scope(upload_future);
     match request.timeout {
         Some(timeout_ms) => state.run_with_timeout(timeout_ms, upload_future)?,
         None => state.runtime.block_on(upload_future)?,
@@ -1134,6 +1137,7 @@ fn handle_daemon_download(
             download_file_with_session_async(session_ref, connection, remote, &local_path).await
         }
     });
+    let download_future = entry.budget.scope(download_future);
     match request.timeout {
         Some(timeout_ms) => state.run_with_timeout(timeout_ms, download_future)?,
         None => state.runtime.block_on(download_future)?,

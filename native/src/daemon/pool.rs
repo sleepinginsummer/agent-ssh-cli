@@ -53,6 +53,7 @@ impl DaemonInner {
 
 pub(super) struct PoolEntry {
     pub(super) session: Arc<client::Handle<RusshClient>>,
+    pub(super) budget: Arc<ChannelBudget>,
     pub(super) probes: ProbeCache,
     runtime: tokio::runtime::Handle,
 }
@@ -102,7 +103,11 @@ impl Slot {
                 users,
                 idle_since,
                 ttl,
-            } => entry.session.is_closed() || (*users == 0 && idle_since.elapsed() >= *ttl),
+            } => {
+                entry.budget.is_bad()
+                    || entry.session.is_closed()
+                    || (*users == 0 && idle_since.elapsed() >= *ttl)
+            }
         }
     }
 }
@@ -132,7 +137,7 @@ impl Drop for Lease<'_> {
             // 旧请求迟到的释放不能删除、续期或重新放回同名的新连接。
             if Arc::ptr_eq(entry, &self.entry) {
                 *users -= 1;
-                if entry.session.is_closed() {
+                if entry.budget.is_bad() || entry.session.is_closed() {
                     inner.connections.remove(name);
                 } else if *users == 0 {
                     *idle_since = Instant::now();
@@ -173,12 +178,13 @@ impl DaemonState {
         &self,
         configs: &[Connection],
         connection: &Connection,
+        budget: Arc<ChannelBudget>,
     ) -> AppResult<client::Handle<RusshClient>> {
         #[cfg(test)]
         if let Some(path) = &self.test_known_hosts {
-            return super::pool_tests::connect_local(connection, path).await;
+            return super::pool_tests::connect_local(connection, path, budget).await;
         }
-        connect_russh(configs, connection).await
+        connect_russh_with_budget(configs, connection, Some(budget)).await
     }
 
     pub(super) fn acquire(
@@ -270,12 +276,17 @@ impl DaemonState {
                 name,
                 failure,
             };
-            let result = self.run_with_timeout(timeout, self.open_session(&configs, &connection));
+            let budget = Arc::new(ChannelBudget::new());
+            let result = self.run_with_timeout(
+                timeout,
+                self.open_session(&configs, &connection, budget.clone()),
+            );
             let session = result.inspect_err(|error| {
                 let _ = attempt.failure.set(error.clone());
             })?;
             let entry = Arc::new(PoolEntry {
                 session: Arc::new(session),
+                budget,
                 probes: ProbeCache::default(),
                 runtime: self.runtime.handle().clone(),
             });

@@ -6,10 +6,12 @@ use std::thread;
 pub(super) async fn connect_local(
     connection: &Connection,
     path: &Path,
+    budget: Arc<ChannelBudget>,
 ) -> AppResult<client::Handle<RusshClient>> {
-    let handler = RusshClient::for_test(connection.port, path.to_owned());
+    let mut handler = RusshClient::for_test(connection.port, path.to_owned());
+    handler.budget = Some(budget);
     let mut handle = client::connect(
-        Arc::new(client::Config::default()),
+        Arc::new(crate::ssh::ssh_client_config()),
         ("127.0.0.1", connection.port),
         handler,
     )
@@ -34,12 +36,19 @@ struct Stats {
     commands: Mutex<Vec<String>>,
     opens: AtomicUsize,
     reject_open: AtomicBool,
+    hold_open: AtomicBool,
+    reject_after_probe: AtomicBool,
+    live: AtomicUsize,
+    peak: AtomicUsize,
     hold_auth: AtomicBool,
     reject_auth: AtomicBool,
     release: AtomicBool,
 }
 
-struct Server(Arc<Stats>);
+struct Server(
+    Arc<Stats>,
+    HashMap<russh::ChannelId, russh::Channel<server::Msg>>,
+);
 impl server::Handler for Server {
     type Error = russh::Error;
     async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
@@ -55,11 +64,42 @@ impl server::Handler for Server {
     }
     async fn channel_open_session(
         &mut self,
-        _: russh::Channel<server::Msg>,
+        channel: russh::Channel<server::Msg>,
         _: &mut Session,
     ) -> Result<bool, Self::Error> {
         self.0.opens.fetch_add(1, Ordering::SeqCst);
-        Ok(!self.0.reject_open.swap(false, Ordering::SeqCst))
+        while self.0.hold_open.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        if self.0.reject_open.swap(false, Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let live = self.0.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.peak.fetch_max(live, Ordering::SeqCst);
+        self.1.insert(channel.id(), channel);
+        Ok(true)
+    }
+    async fn channel_close(
+        &mut self,
+        id: russh::ChannelId,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.1.remove(&id);
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn subsystem_request(
+        &mut self,
+        id: russh::ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(name, "sftp");
+        session.channel_success(id)?;
+        let mut scripts = crate::script_check::tests::Scripts::default();
+        scripts.0.insert("ok".into(), b"true".to_vec());
+        russh_sftp::server::run(self.1.remove(&id).unwrap().into_stream(), scripts).await;
+        Ok(())
     }
     async fn exec_request(
         &mut self,
@@ -68,12 +108,18 @@ impl server::Handler for Server {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8(data.to_owned()).unwrap();
+        self.1.remove(&id);
+        if command == crate::privilege::SUDO_REQUIRE_TTY_PROBE
+            && self.0.reject_after_probe.load(Ordering::SeqCst)
+        {
+            self.0.reject_open.store(true, Ordering::SeqCst);
+        }
         self.0.commands.lock().unwrap().push(command.clone());
         session.channel_success(id)?;
         let handle = session.handle();
         let stats = self.0.clone();
         tokio::spawn(async move {
-            if command.starts_with("echo hold") {
+            if command.starts_with("echo hold") || command.contains("bash ok") {
                 while !stats.release.load(Ordering::SeqCst) {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
@@ -125,7 +171,7 @@ impl Fixture {
         .unwrap();
         let config = serde_json::json!([{
             "name": "test", "host": "127.0.0.1", "port": port, "username": "tester",
-            "password": "first", "blockedCommands": ["rm"], "privilegeEnabled": true
+            "password": "first", "blockedCommands": ["rm"], "privilegeEnabled": true, "suPassword": "test-su"
         }]);
         fs::write(&path, config.to_string()).unwrap();
         crate::config::prepare_connection_config(&path, "test").unwrap();
@@ -142,7 +188,7 @@ impl Fixture {
             });
             while let Ok((stream, _)) = listener.accept().await {
                 let config = config.clone();
-                let handler = Server(server_stats.clone());
+                let handler = Server(server_stats.clone(), HashMap::new());
                 tokio::spawn(async move {
                     if let Ok(session) = server::run_stream(config, stream, handler).await {
                         let _ = session.await;
@@ -168,7 +214,12 @@ impl Fixture {
         handle_daemon_request(&self.state, &self.path, &self.request(command))
     }
     fn spawn(&self, command: &str) -> thread::JoinHandle<AppResult<DaemonResponse>> {
-        let request = self.request(command);
+        self.spawn_request(self.request(command))
+    }
+    fn spawn_request(
+        &self,
+        request: DaemonRequest,
+    ) -> thread::JoinHandle<AppResult<DaemonResponse>> {
         let state = self.state.clone();
         let guard = DaemonState::begin_request(&state);
         thread::spawn(move || {
@@ -280,7 +331,149 @@ fn only_failed_open_is_retried() {
     assert_eq!(f.run("echo once").unwrap().stdout.unwrap(), "echo once");
     assert_eq!(f.stats.opens.load(Ordering::SeqCst), 2);
     assert_eq!(f.commands(), 1);
+    assert_eq!(f.logins(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn raw_socket_blocks_rm_before_any_remote_channel() {
+    let f = Fixture::new();
+    let socket = f._dir.path().join("socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let state = f.state.clone();
+    let path = f.path.clone();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        serve_connection(&mut stream, &path, &state);
+    });
+    let mut stream = connect_socket(&socket, 5000).unwrap();
+    let request = serde_json::json!({"operation":"execute", "configPath":f.path, "cwd":f.path.parent(), "connectionName":"test", "command":"rm example", "pty":false});
+    writeln!(stream, "{request}").unwrap();
+    let response = read_daemon_response(&mut stream).unwrap();
+    server.join().unwrap();
+    assert!(!response.ok);
+    assert!(response.message.unwrap().contains("rm"));
+    assert_eq!(f.stats.opens.load(Ordering::SeqCst), 0);
+    assert_eq!(f.commands(), 0);
+}
+
+#[test]
+fn rejected_open_after_sudo_probe_does_not_replay() {
+    let f = Fixture::new();
+    f.stats.reject_after_probe.store(true, Ordering::SeqCst);
+    let mut request = f.request("echo once");
+    request.privilege = Some(PrivilegeMode::Sudo);
+    assert!(handle_daemon_request(&f.state, &f.path, &request).is_err());
+    assert_eq!(f.stats.opens.load(Ordering::SeqCst), 2);
+    assert_eq!(f.commands(), 1);
     assert_eq!(f.logins(), 1);
+}
+
+#[test]
+fn four_privileged_scripts_share_at_most_eight_channels() {
+    let f = Fixture::new();
+    let workers: Vec<_> = (0..4)
+        .map(|i| {
+            let mut req = f.request("bash ok");
+            req.privilege = Some(if i % 2 == 0 {
+                PrivilegeMode::Sudo
+            } else {
+                PrivilegeMode::Su
+            });
+            f.spawn_request(req)
+        })
+        .collect();
+    until(|| {
+        f.stats
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("bash ok"))
+            .count()
+            == 4
+    });
+    assert_eq!(f.stats.peak.load(Ordering::SeqCst), 8);
+    assert!(f.stats.opens.load(Ordering::SeqCst) > 8);
+    f.stats.release.store(true, Ordering::SeqCst);
+    for worker in workers {
+        worker.join().unwrap().unwrap();
+    }
+    assert_eq!(f.logins(), 1);
+}
+
+#[test]
+fn ninth_channel_waits_for_remote_close() {
+    let f = Fixture::new();
+    let lease = f
+        .state
+        .acquire(&f.path, &f.request("echo unused"), 5000)
+        .unwrap();
+    let entry = &lease.entry;
+    f.state.runtime.block_on(entry.budget.scope(async {
+        let open = || {
+            crate::ssh::open_channel(
+                &entry.session,
+                &lease.connection,
+                crate::ssh::ChannelKind::Exec,
+            )
+        };
+        let mut channels = Vec::new();
+        for _ in 0..8 {
+            channels.push(open().await.unwrap());
+        }
+        let mut ninth = Box::pin(open());
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut ninth)
+            .await
+            .is_err());
+        assert_eq!(f.stats.opens.load(Ordering::SeqCst), 8);
+        // 让服务端结束命令并发回 CLOSE，单纯丢弃客户端对象不算远端关闭。
+        channels[0].exec(true, "echo done").await.unwrap();
+        channels.push(ninth.await.unwrap());
+        assert_eq!(f.stats.opens.load(Ordering::SeqCst), 9);
+        for channel in channels {
+            channel.close().await.unwrap();
+        }
+    }));
+}
+
+#[test]
+fn shorter_transfer_deadline_retires_pending_open_without_replay() {
+    let f = Fixture::new();
+    f.run("echo warm").unwrap();
+    f.stats.hold_open.store(true, Ordering::SeqCst);
+    let mut req = f.request("unused");
+    req.operation = "download".into();
+    req.local_path = Some("download".into());
+    req.remote_path = Some("remote".into());
+    req.timeout = Some(300);
+    assert!(handle_daemon_request(&f.state, &f.path, &req)
+        .unwrap_err()
+        .is_timeout());
+    assert_eq!(f.stats.opens.load(Ordering::SeqCst), 2);
+    assert!(f.state.pool_is_empty());
+    f.stats.hold_open.store(false, Ordering::SeqCst);
+    f.run("echo fresh").unwrap();
+    assert_eq!(f.logins(), 2);
+}
+
+#[test]
+fn stalled_open_retires_session_without_disconnecting_peer() {
+    let f = Fixture::new();
+    let peer = f.spawn("echo hold-peer");
+    until(|| f.commands() == 1);
+    f.stats.hold_open.store(true, Ordering::SeqCst);
+    let mut req = f.request("echo never");
+    req.timeout = Some(15000);
+    let error = handle_daemon_request(&f.state, &f.path, &req).unwrap_err();
+    assert!(error.message.contains("打开会话超时"), "{error}");
+    assert!(f.state.pool_is_empty());
+    f.stats.hold_open.store(false, Ordering::SeqCst);
+    f.stats.release.store(true, Ordering::SeqCst);
+    peer.join().unwrap().unwrap();
+    f.run("echo fresh").unwrap();
+    assert_eq!(f.logins(), 2);
+    assert_eq!(f.commands(), 2);
 }
 
 #[test]
