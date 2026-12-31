@@ -1,6 +1,6 @@
 {
   "name": "agent-ssh-cli",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "基于 CLI 的 SSH 代理工具，按 ssh-mcp-server 的能力一一映射",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
@@ -37,10 +37,10 @@
     "test:e2e:transfer": "bash scripts/test-daemon-e2e.sh"
   },
   "optionalDependencies": {
-    "@agent-ssh-cli/darwin-arm64": "0.10.0",
-    "@agent-ssh-cli/darwin-x64": "0.10.0",
-    "@agent-ssh-cli/linux-arm64": "0.10.0",
-    "@agent-ssh-cli/linux-x64": "0.10.0",
-    "@agent-ssh-cli/win32-x64": "0.10.0"
+    "@agent-ssh-cli/darwin-arm64": "0.11.0",
+    "@agent-ssh-cli/darwin-x64": "0.11.0",
+    "@agent-ssh-cli/linux-arm64": "0.11.0",
+    "@agent-ssh-cli/linux-x64": "0.11.0",
+    "@agent-ssh-cli/win32-x64": "0.11.0"
   }
 }
