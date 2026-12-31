@@ -5,7 +5,16 @@ description: 使用基于 SSH 的 CLI 安全操作远端服务器并管理本地
 
 # agent-ssh-cli 使用说明
 
-`agentsshcli` 是一个通过 npm 安装、由 Rust 原生执行器完成 SSH 操作的命令行工具，用于让 AI 或用户通过本地配置安全地操作远端服务器。
+`agentsshcli` 是终端命令。`agent-ssh-cli` 是 npm 包名，不能用作命令。
+
+用户已给出连接名和明确的只读命令时，第一步直接执行。默认用第一行，只有明确要求直连或禁用缓存才用第二行。每次只选一行，不先试包名、查帮助、列连接或读配置。危险操作、提权和首次信任仍按下文处理。
+
+```bash
+agentsshcli exec "<connectionName>" "<command>"
+agentsshcli exec --no-cache "<connectionName>" "<command>"
+```
+
+把整条远端命令作为一个参数，避免本地 Shell 提前展开变量或管道。连接名缺失时才用 `list` 匹配，遇到权限或信任错误先停下，不换工具重试。
 
 它能做的事：
 
@@ -52,7 +61,7 @@ description: 使用基于 SSH 的 CLI 安全操作远端服务器并管理本地
 
 ## 环境校验
 
-调用前优先检查 CLI 本身是否可用：
+仅在用户要求检查环境或命令找不到时执行以下诊断。先检查实际命令。
 
 ```bash
 agentsshcli --help
@@ -67,7 +76,7 @@ npm --version
 
 如果 `node` 或 `npm` 不存在，提示用户先安装 Node.js `>= 18` 和 npm `>= 8`。
 
-CLI 可用后，再检查配置文件是否存在：
+仅在提示配置缺失时检查文件是否存在。
 
 ```bash
 test -f "${AGENT_SSH_CONFIG:-$HOME/.agent-ssh-cli/config.json}"
