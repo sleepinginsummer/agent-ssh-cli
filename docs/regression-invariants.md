@@ -68,4 +68,4 @@
 
 仓库根目录运行 `cargo test --manifest-path native/Cargo.toml --locked --offline regression_invariants`。新增模块仅在 `native/src/transfer.rs`、`native/src/privilege.rs` 和 `native/tests/cli.rs` 文件末尾。CLI 子进程清空环境并指向不可用的合成配置路径。没有调用远端、用户配置、安装或发布流程。
 
-本次追加筛选 `-- regression_invariants daemon_response_ stop_flag_is_explicit only_idempotent_operations privilege::tests:: transfer::tests::`，17 项单元和 2 项入口测试通过，其中新增 5 项。未跑完整套件。
+历史回归筛选共通过 17 项单元与 2 项入口测试，其中新增 5 项。合并所有模块后，完整套件 159 项单元、3 项入口测试通过。直发 Unix socket 的拦截、8 条通道上限、凭据轮换、脚本复核均使用回环服务验证。真实服务器只执行固定 `printf`。
