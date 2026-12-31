@@ -414,7 +414,8 @@
               <div class="section-title"><h2>命令规则</h2></div>
               <div class="fields">
                 <div class="field full"><span class="label" id="blocked-label">拦截高危命令</span><div class="rule-options" id="f-blockedCommands" role="group" aria-labelledby="blocked-label"></div></div>
-                <div class="field full rule-options"><label><input id="f-checkScripts" type="checkbox">执行前检查远端脚本内容（勾选高危命令后生效）</label></div>
+                <div class="field full rule-options"><label><input id="f-checkScripts" aria-describedby="script-scope" type="checkbox">执行前检查远端脚本内容（勾选高危命令后生效）</label></div>
+                <p class="field full rule-note" id="script-scope">只检查 Shell 命令。无法识别 Python、Perl、awk 等程序内部的调用。脚本请写明路径，如 /opt/bin/cleanup，仅写 cleanup 不会搜索 PATH。</p>
                 <div class="field full" id="migration" hidden>
                   <details><summary class="rule-note">检测到旧默认黑名单 · 查看迁移差异</summary>
                     <p class="rule-note" id="migration-diff"></p>

@@ -127,6 +127,8 @@ Minimal example:
 
 New editor connections block `rm`, `shutdown` and `reboot` by default. Upgrade all clients before migrating legacy defaults. Custom regular expressions still match the full input. The editor checks text locally. With built-in rules enabled, `checkScripts` defaults to true and checks recognized Shell scripts over SFTP before execution. Unreadable or changed scripts are rejected. Prefer absolute paths. Static checks cannot guarantee runtime behavior, including aliases, other languages and file replacement after verification. Use server permissions to protect data. Transfers are unaffected.
 
+Executable paths containing `/` are inspected even without a filename extension. The check reads the header, skips ELF bodies and inspects Shell scripts. Use `/opt/bin/cleanup-job` instead of `cleanup-job` because the checker does not search the remote `PATH`. It cannot inspect calls inside Python, Perl or awk, or read files on a second SSH target.
+
 **Quick commands:**
 
 ```bash

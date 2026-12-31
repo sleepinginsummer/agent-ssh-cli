@@ -164,6 +164,7 @@ agentsshcli stop-editor [--config <path>]
 - `suUser`: su 目标用户，默认 `root`；`suPassword`/`suPasswordRef` 必须保存目标用户密码
 - `commandWhitelist` / `commandBlacklist`: 命令白/黑名单正则数组
 - `blockedCommands` 按命令位置拦截勾选的高危命令，缺省为空。`checkScripts` 默认开启，有内置规则时执行前通过 SFTP 只读检查可识别的 Shell 脚本。脚本无法确认时停止执行。旧连接需在编辑器中手动迁移旧默认正则。
+- 对无扩展名脚本请写带 `/` 的路径。不会搜索远端 `PATH`，也不分析 Python、Perl、awk 内部调用。
 
 跳板机示例：
 
