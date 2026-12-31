@@ -51,7 +51,7 @@
     .path-index .icon { width: 14px; height: 14px; }
     .pathbar code { overflow: hidden; color: var(--muted-strong); font: 11px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
     .top-actions { display: flex; align-items: center; gap: 8px; padding: 0 14px; border-left: 1px solid var(--line); }
-    .top-actions .top-tool { min-height: 34px; padding: 6px 10px; font: 600 10px var(--font-mono); white-space: nowrap; }
+    .top-actions .top-tool { min-height: 34px; padding: 6px 10px; font: 600 12px var(--font-ui); white-space: nowrap; }
     .top-actions .top-tool.active { border-color: rgba(255, 157, 66, .48); background: var(--accent-soft); color: var(--accent); }
     .btn, .icon-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 36px; border: 1px solid var(--line-dark); border-radius: var(--radius); background: transparent; color: var(--muted-strong); font-size: 12px; font-weight: 700; transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease, transform 150ms ease; }
     .btn { padding: 7px 12px; } .icon-btn { width: 36px; padding: 0; }
@@ -119,7 +119,7 @@
     .endpoint { overflow: hidden; color: var(--muted); font: 10px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
     .identity-actions { display: flex; flex: 0 0 auto; gap: 6px; }
     .identity-actions .icon-btn { width: 32px; min-height: 32px; }
-    .identity-actions #test-connection { min-height: 32px; padding: 5px 9px; font-size: 10px; white-space: nowrap; }
+    .identity-actions #test-connection { min-height: 34px; padding: 5px 10px; font-size: 12px; white-space: nowrap; }
     .test-status { margin-top: 6px; color: var(--muted-strong); font-size: 11px; overflow-wrap: anywhere; }
     .test-status.success { color: var(--signal); }
     .test-status.failure { color: var(--danger); }
@@ -196,9 +196,9 @@
     .toggle input:focus-visible + .toggle-ui { outline: 2px solid var(--accent); outline-offset: 2px; }
 
     .json-panel { display: grid; grid-template-rows: 62px minmax(0, 1fr) 38px; min-width: 0; min-height: 0; overflow: hidden; border-left: 1px solid var(--line); background: var(--code); color: var(--code-text); }
-    .json-head { display: flex; align-items: center; gap: 10px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--line); background: var(--surface); }
+    .json-head { display: flex; align-items: center; gap: 6px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--surface); }
     .json-head > .icon { color: var(--accent); } .json-title { min-width: 0; }
-    .json-title strong { display: block; font: 600 11px var(--font-mono); }
+    .json-title strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 11px var(--font-mono); }
     .json-title span { display: block; margin-top: 4px; color: var(--muted); font: 9px var(--font-mono); }
     .json-tools { display: flex; align-items: center; gap: 5px; margin-left: auto; }
     .json-panel .icon-btn { min-height: 32px; width: 32px; border-color: transparent; }
@@ -217,9 +217,12 @@
     .j-key { color: #8fd7ff; } .j-string { color: #c4df9b; } .j-number { color: var(--accent); } .j-boolean { color: #ff8b79; } .j-null { color: var(--muted); }
     .json-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 14px; border-top: 1px solid var(--line); background: var(--code-2); color: var(--muted); font: 9px var(--font-mono); }
     .json-valid { color: var(--signal); }
-    .statusbar { display: flex; align-items: center; min-width: 0; gap: 10px; padding: 0 18px 0 42px; border-top: 1px solid var(--line); background: var(--surface); color: var(--muted); font: 10px var(--font-mono); }
+    .statusbar { display: flex; align-items: center; min-width: 0; gap: 10px; padding: 0 18px; border-top: 1px solid var(--line); background: var(--surface); color: var(--muted-strong); font: 12px var(--font-ui); }
     .statusbar .icon { width: 12px; height: 12px; color: var(--signal); } .statusbar .error-state { color: var(--danger); }
-    .status-meta { display: flex; gap: 16px; margin-left: 0; } .status-meta::before { color: #516476; content: "·"; }
+    .status-meta { display: flex; gap: 10px; } .status-meta::before { content: "·"; }
+    .closed { display: grid; height: 100dvh; place-items: center; }
+    .toast.err .toast-mark { color: var(--danger); background: var(--danger-soft); }
+    #toast-text { overflow-wrap: anywhere; }
     .toast { position: fixed; right: 18px; bottom: 74px; z-index: 80; display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: center; gap: 10px; width: min(360px, calc(100vw - 32px)); padding: 11px; border: 1px solid rgba(255, 173, 85, .4); border-radius: var(--radius); background: var(--surface-muted); color: var(--ink); box-shadow: 0 14px 34px rgba(0, 0, 0, .28); font-size: 12px; font-weight: 700; opacity: 0; pointer-events: none; transform: translateY(14px); transition: opacity 160ms ease, transform 220ms var(--ease-spring); }
     .toast.show { opacity: 1; transform: translateY(0); }
     .toast-mark { display: grid; width: 28px; height: 28px; place-items: center; border-radius: 6px; background: var(--accent-soft); color: var(--accent); }
@@ -236,10 +239,10 @@
     }
     @media (max-width: 760px) {
       body { overflow: auto; }
-      .app { grid-template-rows: auto minmax(0, 1fr) 54px; min-height: 760px; }
+      .app { grid-template-rows: auto minmax(0, 1fr) 60px; min-height: 0; }
       .topbar { grid-template-columns: 1fr auto; min-height: 54px; }
       .brand { min-width: 0; border-right: 0; } .brand-copy span { display: none; }
-      .pathbar { grid-column: 1 / -1; grid-row: 2; min-height: 38px; border-top: 1px solid var(--line); }
+      .pathbar { display: none; }
       .top-actions { grid-column: 2; grid-row: 1; padding: 0 10px; border-left: 0; }
       .top-actions .top-tool { width: 34px; padding: 0; } .top-actions .top-tool span { display: none; }
       .workspace { display: block; overflow-y: auto; }
@@ -247,20 +250,26 @@
       .connections-head { display: grid; grid-template-columns: auto minmax(170px, 1fr); align-items: center; gap: 14px; }
       .eyebrow { margin: 0; }
       .connection-list { display: flex; gap: 5px; overflow-x: auto; padding: 8px 10px; }
-      .connection-item { flex: 0 0 205px; margin: 0; } .connections-foot { display: none; }
+      .connection-item { flex: 0 0 205px; margin: 0; }
+      .connections-foot { padding: 6px 12px 12px; }
       .mode-switch.list-mode { grid-column: 1 / -1; margin-top: 0; }
       .connection-list[data-mode="group"], .connection-list[data-mode="tags"] { display: block; max-height: 280px; overflow-y: auto; }
       .editor { min-height: 760px; }
       .identity { gap: 10px; min-height: 0; padding: 14px 16px 12px; }
       .identity h1 { font-size: 18px; } .identity-primary { align-items: flex-start; flex-direction: column; gap: 3px; }
+      .identity-head { flex-wrap: wrap; gap: 10px; }
       .identity-actions { padding-top: 0; }
       .route-summary { padding: 10px 12px; }
       .route-node-text { max-width: 190px; }
       .route-link { flex-basis: 28px; }
       .tabs { padding: 0 16px; overflow-x: auto; } .tab { min-width: 72px; }
       .form-scroll { padding: 0 16px 58px; } .fields { grid-template-columns: 1fr; } .field, .field.full, .field[class*="span-"] { grid-column: 1 / -1; }
-      .json-panel { top: 0; bottom: 0; width: 100vw; }
-      .statusbar { padding: 0 14px; } .status-meta span:first-child { display: none; }
+      .json-panel { top: 54px; bottom: 60px; width: 100vw; }
+      .json-head > .icon, .json-title { display: none; }
+      .json-tools { width: 100%; justify-content: space-between; }
+      .statusbar { padding: 0 12px; gap: 6px; } .status-meta, .statusbar > .icon { display: none; }
+      .statusbar #status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .statusbar button { flex: none; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; scroll-behavior: auto !important; transition-duration: .01ms !important; }
@@ -441,7 +450,7 @@
           <svg class="icon" aria-hidden="true"><use href="#i-file-json"></use></svg>
           <div class="json-title"><strong>config.json</strong><span>与表单实时同步</span></div>
           <div class="json-tools">
-            <div class="view-switch"><button class="active" id="preview-mode" type="button">预览</button><button id="source-mode" type="button">源码</button></div>
+            <div class="view-switch" role="group" aria-label="JSON 编辑模式"><button class="active" id="preview-mode" type="button" aria-pressed="true">预览</button><button id="source-mode" type="button" aria-pressed="false">源码</button></div>
             <div class="scope-switch" role="group" aria-label="JSON 显示范围"><button class="active" id="json-scope-all" type="button" aria-pressed="true">全局</button><button id="json-scope-current" type="button" aria-pressed="false">当前连接</button></div>
             <button class="icon-btn" id="copy-json" type="button" title="复制 JSON" aria-label="复制 JSON"><svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg></button>
             <button class="icon-btn" id="close-json" type="button" title="关闭 JSON" aria-label="关闭 JSON"><svg class="icon" aria-hidden="true"><use href="#i-panel-right-close"></use></svg></button>
@@ -453,8 +462,8 @@
     </div>
 
     <footer class="statusbar">
-      <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span id="status">配置有效</span>
-      <div class="status-meta"><span>UTF-8 / 2 空格</span><span id="status-count">3 个连接</span></div>
+      <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span role="status" id="status">已同步</span>
+      <div class="status-meta"><span id="status-count"></span></div>
       <button class="btn" id="discard" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-undo-2"></use></svg><span>撤销改动</span></button>
       <button class="btn primary" id="save" type="button"><svg class="icon" aria-hidden="true"><use href="#i-save"></use></svg><span>保存配置</span><span class="unsaved-dot" aria-hidden="true"></span></button>
     </footer>
@@ -486,6 +495,8 @@
     let connections = structuredClone(seed);
     let selected = 0;
     let dirty = false;
+    let saving = false;
+    let closed = false;
     let listMode = "all";
     const collapsedSections = new Map();
     let savedConnections = structuredClone(seed);
@@ -510,7 +521,7 @@
     const workspace = $(".workspace");
     const jsonPanelMedia = window.matchMedia("(max-width: 1240px)");
     let jsonPanelOpen = !jsonPanelMedia.matches;
-    let jsonScope = "all";
+    let jsonScope = "current";
     const editorToken = new URLSearchParams(location.hash.slice(1)).get("t") || "";
     // EDITOR_VALIDATION_START：仅包含可在 Node VM 中执行的前端即时校验纯逻辑。
     const commandOptions = ["rm", "shutdown", "reboot", "poweroff", "halt", "mkfs", "dd", "shred", "truncate", "unlink", "find -delete"];
@@ -932,7 +943,7 @@
           if (current() === item) renderSecrets();
         }, 15000);
       } catch (error) {
-        toast(error.message);
+        toast(error.message, "err");
       } finally {
         renderSecrets();
       }
@@ -1037,7 +1048,7 @@
         state.draftValue = event.target.value;
         if (state.draftValue && !item[spec.refField]) {
           // 首次输入明文时按连接名生成引用，和登录密码沿用同一引用前缀。
-          if (!item.name) return toast("请先填写连接名称");
+          if (!item.name) return toast("请先填写连接名称", "err");
           item[spec.refField] = `${secretRefPrefix}${item.name}${spec.refSuffix}`;
           state.createdRef = true;
           $(`#f-${spec.refField}`).value = item[spec.refField];
@@ -1091,9 +1102,9 @@
         if (error) error.textContent = errors[key] || "";
       });
       const count = result.errors.reduce((total, item) => total + Object.keys(item).length, 0);
-      $("#status").textContent = result.ok ? "配置有效" : `${count} 个配置项需要修正`;
+      $("#status").textContent = result.ok ? syncLabel() : `${count} 个配置项需要修正`;
       $("#status").classList.toggle("error-state", !result.ok);
-      $(".statusbar > .icon use").setAttribute("href", result.ok ? "#i-check" : "#i-circle-alert");
+      $(".statusbar > .icon use").setAttribute("href", !result.ok ? "#i-circle-alert" : dirty ? "#i-save" : "#i-check");
       return result.ok;
     }
 
@@ -1143,6 +1154,7 @@
 
     function connectionChanged(item) {
       const saved = savedByItem.get(item);
+      if (!saved || JSON.stringify(ordered(item)) !== JSON.stringify(ordered(saved))) return true;
       return SECRET_KINDS.some(spec => {
         const state = secretUi.get(item)?.[spec.kind];
         return state?.mode === "draft" && Boolean(state.draftValue);
@@ -1150,6 +1162,7 @@
     }
 
     function markDirty() { editVersion += 1; setTestStatus(); updateSyncState(); }
+    function syncLabel() { return saving ? "保存中…" : dirty ? "未保存" : "已同步"; }
     function updateSyncState() {
       dirty = (jsonSource.classList.contains("active") && jsonSource.value !== jsonText()) || !connectionsSemanticallyEqual(connections, savedConnections) || connections.some(item => {
         return SECRET_KINDS.some(spec => {
@@ -1157,6 +1170,11 @@
           return state?.mode === "draft" && Boolean(state.draftValue);
         });
       });
+      $("#save").disabled = !dirty || saving || $("#reload").disabled;
+      if (!$("#status").classList.contains("error-state")) {
+        $("#status").textContent = syncLabel();
+        $(".statusbar > .icon use").setAttribute("href", dirty ? "#i-save" : "#i-check");
+      }
       $("#save").classList.toggle("dirty", dirty);
       $("#discard").disabled = !dirty || $("#save").disabled;
       const changedByItem = new Map();
@@ -1286,7 +1304,7 @@
 
     async function testRules() {
       const command = $("#rule-command").value;
-      if (!command.trim()) return toast("请输入测试命令");
+      if (!command.trim()) return toast("请输入测试命令", "err");
       const { blockedCommands = [], checkScripts = true, commandWhitelist = [], commandBlacklist = [] } = current();
       const version = ++ruleTestVersion;
       const output = $("#rule-result");
@@ -1313,7 +1331,8 @@
     // EDITOR_RULES_END
 
     function addConnection() {
-      if (!commitPendingJsonSource()) return;
+      setJsonView("preview");
+      if (form.inert) return;
       let number = connections.length + 1;
       let name = `新连接 ${number}`;
       while (connections.some(item => item.name === name)) name = `新连接 ${++number}`;
@@ -1322,11 +1341,17 @@
       $("#search").value = "";
       markDirty();
       renderAll();
-      $("#f-host").focus();
+      focusConnectionName();
     }
 
+    function focusConnectionName() {
+      $('[data-tab="connection"]').click();
+      $("#f-name").focus();
+      $("#f-name").select();
+    }
     function duplicateConnection() {
-      if (!commitPendingJsonSource()) return;
+      setJsonView("preview");
+      if (form.inert) return;
       const copy = structuredClone(current());
       let number = 2;
       const base = `${copy.name || "连接"} 副本`;
@@ -1338,14 +1363,17 @@
       connections.splice(selected + 1, 0, copy);
       clearSecretState(copy);
       selected += 1;
+      $("#search").value = "";
       markDirty();
       renderAll();
-      toast("连接已复制");
+      focusConnectionName();
+      toast(`已复制为“${copy.name}”`);
     }
 
     function deleteConnection() {
       if (!commitPendingJsonSource()) return;
-      if (connections.length === 1) return toast("至少保留一个连接");
+      if (connections.length === 1) return toast("至少保留一个连接", "err");
+      if (!window.confirm(`删除连接“${current().name}”吗？保存配置后生效。`)) return;
       const removed = connections.splice(selected, 1)[0];
       selected = Math.min(selected, connections.length - 1);
       markDirty();
@@ -1426,7 +1454,7 @@
       const result = parseAndValidateSource();
       renderJsonStatus(result);
       if (!result.ok) {
-        toast(`JSON 未应用：${result.error.message}`);
+        toast(`JSON 未应用：${result.error.message}`, "err");
         return false;
       }
       try {
@@ -1445,7 +1473,7 @@
         return true;
       } catch (error) {
         renderJsonStatus({ ok: false, kind: "structure" });
-        toast(`JSON 未应用：${error.message}`);
+        toast(`JSON 未应用：${error.message}`, "err");
         return false;
       }
     }
@@ -1469,7 +1497,10 @@
 
     function setJsonView(mode) {
       const source = mode === "source";
+      if (source === jsonSource.classList.contains("active")) return;
       if (!source && !commitPendingJsonSource()) return;
+      $("#preview-mode").setAttribute("aria-pressed", String(!source));
+      $("#source-mode").setAttribute("aria-pressed", String(source));
       $("#preview-mode").classList.toggle("active", !source);
       $("#source-mode").classList.toggle("active", source);
       jsonPreview.classList.toggle("hidden", source);
@@ -1479,6 +1510,7 @@
     }
 
     function syncJsonPanelState() {
+      jsonPanel.inert = !jsonPanelOpen;
       workspace.classList.toggle("json-panel-closed", !jsonPanelOpen);
       jsonPanel.classList.toggle("closed", !jsonPanelOpen);
       jsonPanel.classList.toggle("open", jsonPanelOpen);
@@ -1488,19 +1520,25 @@
       toggle.classList.toggle("active", jsonPanelOpen);
       toggle.setAttribute("aria-label", jsonPanelOpen ? "关闭 JSON" : "打开 JSON");
       toggle.title = jsonPanelOpen ? "关闭 JSON" : "打开 JSON";
+      if (!jsonPanelOpen && jsonPanel.contains(document.activeElement)) toggle.focus();
     }
 
     function setJsonPanelOpen(open) {
-      if (!open && jsonPanelOpen && !commitPendingJsonSource()) return;
+      if (!open && jsonSource.classList.contains("active")) {
+        setJsonView("preview");
+        if (jsonSource.classList.contains("active")) return;
+      }
       jsonPanelOpen = open;
       syncJsonPanelState();
     }
 
-    function toast(message) {
+    function toast(message, kind = "") {
+      $("#toast").classList.toggle("err", kind === "err");
+      $(".toast-mark use").setAttribute("href", kind === "err" ? "#i-circle-alert" : "#i-check");
       clearTimeout(toastTimer);
       $("#toast-text").textContent = message;
       $("#toast").classList.add("show");
-      toastTimer = setTimeout(() => $("#toast").classList.remove("show"), 2300);
+      toastTimer = setTimeout(() => $("#toast").classList.remove("show"), 3200);
     }
 
     async function apiRequest(path, options = {}) {
@@ -1512,7 +1550,7 @@
     }
 
     function reportEditorActivity() {
-      if (location.protocol === "file:") return;
+      if (closed || location.protocol === "file:") return;
       const now = Date.now();
       if (now - lastActivityReport < ACTIVITY_REPORT_INTERVAL_MS) return;
       lastActivityReport = now;
@@ -1547,25 +1585,27 @@
         };
 
         if (editVersion !== expectedVersion) {
-          toast("重新载入期间配置已被修改，磁盘内容未应用");
+          toast("重新载入期间配置已被修改，磁盘内容未应用", "err");
           return false;
         }
 
+        const previousName = current()?.name;
         connections = snapshot.connections;
         ruleDefaults = snapshot.defaults;
         configHash = snapshot.hash;
         secretRefPrefix = snapshot.secretRefPrefix;
-        selected = 0;
-        referenceName = connections[0].name;
+        selected = Math.max(0, connections.findIndex(item => item.name === previousName));
+        referenceName = current().name;
         captureSavedSnapshot(connections);
         setTestStatus();
         editVersion = 0;
         $("#config-path").textContent = snapshot.path;
         jsonSource.value = jsonText();
         renderAll();
+        setJsonView("preview");
         return true;
       } catch (error) {
-        toast(error.message);
+        toast(error.message, "err");
         return false;
       }
     }
@@ -1637,7 +1677,7 @@
       });
       const button = $("#test-connection");
       button.disabled = true;
-      button.querySelector("span").textContent = "测试中...";
+      button.querySelector("span").textContent = "测试中…";
       setTestStatus("正在连接...");
       try {
         // 固定测试快照，信任与重试均使用同一份配置，避免登记到后来修改的地址。
@@ -1656,8 +1696,12 @@
       if (dirty && !window.confirm("当前修改尚未保存，仍要从磁盘重新载入吗？")) return;
       const button = $("#reload");
       button.disabled = true;
+      updateSyncState();
+      $("#close-editor").disabled = true;
       const loaded = await loadConfiguration();
       button.disabled = false;
+      $("#close-editor").disabled = false;
+      updateSyncState();
       if (loaded) toast("已从磁盘重新载入");
     }
 
@@ -1674,6 +1718,7 @@
       jsonSource.value = jsonText();
       renderAll();
       renderJsonStatus({ ok: true });
+      setJsonView("preview");
       toast("已撤销未保存的改动");
     }
 
@@ -1682,19 +1727,22 @@
       if (location.protocol === "file:") return toast("文件预览模式没有编辑服务");
       const button = $("#close-editor");
       button.disabled = true;
+      $(".app").inert = true;
       try {
         await apiRequest("/api/stop", { method: "POST", body: "{}" });
-        toast("编辑服务已关闭");
-        setTimeout(() => window.close(), 150);
+        closed = true;
+        document.body.innerHTML = '<main class="closed" role="status">编辑服务已关闭，请重新运行 edit-config</main>';
       } catch (error) {
         button.disabled = false;
-        toast(error.message);
+        $(".app").inert = false;
+        toast(error.message, "err");
       }
     }
 
     async function saveConfiguration() {
+      if (saving || !dirty || $("#reload").disabled || $(".app").inert) return;
       if (jsonSource.classList.contains("active") && !applySource()) return;
-      if (!validate()) return toast("请先修正配置错误");
+      if (!validate()) return toast("请先修正配置错误", "err");
       if (location.protocol === "file:") return toast("文件预览模式不会写入磁盘");
 
       const saveConnections = structuredClone(connections);
@@ -1707,8 +1755,10 @@
       }));
       const passwordUpdates = draftSnapshots.map(({ name, value, kind }) => ({ name, value, kind }));
       const button = $("#save");
-      button.disabled = true;
-      $("#discard").disabled = true;
+      saving = true;
+      $("#reload").disabled = $("#close-editor").disabled = true;
+      button.querySelector("span").textContent = "保存中…";
+      updateSyncState();
       try {
         const payload = await apiRequest("/api/config", {
           method: "POST",
@@ -1726,11 +1776,13 @@
         transferSavedIdentities(savedItems, connections);
         updateSyncState();
         renderSecrets();
-        toast("配置已保存");
+        toast(dirty ? "配置已保存，后续改动尚未保存" : "配置已保存");
       } catch (error) {
-        toast(error.message);
+        toast(error.message, "err");
       } finally {
-        button.disabled = false;
+        saving = false;
+        $("#reload").disabled = $("#close-editor").disabled = false;
+        button.querySelector("span").textContent = "保存配置";
         updateSyncState();
       }
     }
@@ -1780,7 +1832,7 @@
 
     $("#json-toggle").addEventListener("click", () => setJsonPanelOpen(!jsonPanelOpen));
     $("#close-json").addEventListener("click", () => setJsonPanelOpen(false));
-    jsonPanelMedia.addEventListener("change", event => setJsonPanelOpen(!event.matches));
+    jsonPanelMedia.addEventListener("change", event => { if (!closed) setJsonPanelOpen(!event.matches); });
     $("#preview-mode").addEventListener("click", () => setJsonView("preview"));
     $("#source-mode").addEventListener("click", () => setJsonView("source"));
     $("#json-scope-all").addEventListener("click", () => setJsonScope("all"));
@@ -1795,7 +1847,7 @@
         await navigator.clipboard.writeText(text);
         toast("JSON 已复制");
       }
-      catch { toast("浏览器未允许访问剪贴板"); }
+      catch { toast("浏览器未允许访问剪贴板", "err"); }
     });
 
     ["pointerdown", "keydown", "input"].forEach(type => {
@@ -1803,13 +1855,30 @@
     });
 
     window.addEventListener("beforeunload", event => {
-      if (!dirty) return;
+      if (!dirty || closed) return;
       event.preventDefault();
       event.returnValue = "";
     });
 
     window.addEventListener("keydown", event => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") { event.preventDefault(); $("#save").click(); }
+      if (closed || event.isComposing || event.defaultPrevented || $(".app").inert || $("#host-trust-dialog").open) return;
+      const meta = event.metaKey || event.ctrlKey;
+      if (meta && event.key.toLowerCase() === "s") { event.preventDefault(); $("#save").click(); }
+      if (meta && event.key.toLowerCase() === "j") { event.preventDefault(); $("#json-toggle").click(); }
+      if (event.key === "Escape" && jsonPanelOpen) { setJsonPanelOpen(false); return; }
+      if (meta || event.altKey || form.inert || event.target.closest?.("input,textarea,select")) return;
+      if (event.key === "n") { event.preventDefault(); addConnection(); return; }
+      const step = ["ArrowDown", "j"].includes(event.key) ? 1 : ["ArrowUp", "k"].includes(event.key) ? -1 : 0;
+      if (!step) return;
+      event.preventDefault();
+      // 搜索和折叠后只遍历仍可见的连接，多标签入口按首次出现去重。
+      const rows = [...list.querySelectorAll("[data-index]")].filter(row => row.getClientRects().length);
+      const indices = [...new Set(rows.map(row => Number(row.dataset.index)))];
+      if (!indices.length) return;
+      const index = Math.max(0, Math.min(indices.length - 1, indices.indexOf(selected) + step));
+      selectConnection(indices[index]);
+      [...list.querySelectorAll(`[data-index="${selected}"]`)].find(row => row.getClientRects().length)
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
     });
 
     captureSavedSnapshot(connections);

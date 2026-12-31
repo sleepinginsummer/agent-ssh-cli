@@ -299,6 +299,32 @@ for (const [response, message] of [
   assert.deepEqual(plain(runForm("ordered(current())")), savedRule);
 }
 
+// 删除只改内存草稿。取消和仅剩一个连接时都必须保持原样。
+const deletion = vm.createContext({
+  connections: [{ name: "first" }, { name: "second" }], selected: 0,
+  current() { return deletion.connections[deletion.selected]; },
+  window: { confirm: () => false },
+  commitPendingJsonSource: () => true, markDirty() {}, renderAll() {}, toast() {}
+});
+vm.runInContext(extractSection("    function deleteConnection()", "    function parseAndValidateSource(", "删除连接"), deletion);
+deletion.deleteConnection();
+assert.equal(deletion.connections.length, 2);
+deletion.window.confirm = () => true;
+deletion.deleteConnection();
+deletion.deleteConnection();
+assert.deepEqual(deletion.connections, [{ name: "second" }]);
+assert.equal(deletion.selected, 0);
+// 普通字段改动和新增连接也要显示未保存状态，不能只看密码草稿。
+const dirtyContext = vm.createContext({
+  savedByItem: new WeakMap(), secretUi: new WeakMap(), SECRET_KINDS: [], ordered: value => value
+});
+vm.runInContext(extractSection("    function connectionChanged(", "    function markDirty(", "连接改动标记"), dirtyContext);
+const original = { name: "server", host: "one" };
+assert.equal(dirtyContext.connectionChanged(original), true);
+dirtyContext.savedByItem.set(original, { ...original });
+assert.equal(dirtyContext.connectionChanged(original), false);
+original.host = "two";
+assert.equal(dirtyContext.connectionChanged(original), true);
 // 编译整个页面脚本，并验证首次信任流程的关键异步边界。
 new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
 const trustFlowSource = extractSection("    function hostTrustRequest(", "    async function testConnection()", "主机信任流程");
